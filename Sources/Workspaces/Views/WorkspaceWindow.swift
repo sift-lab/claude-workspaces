@@ -4,12 +4,14 @@ import WorkspacesCore
 
 enum DetailMode: Hashable { case single, grid }
 
-/// What a workspace window can open, for the ⌘T, ⌥⌘T and ⇧⌘T menu items.
+/// What a workspace window can open, for the ⌘T, ⌥⌘T, ⇧⌘T and ⌃⌘T menu items.
 struct WorkspaceActions {
     var workspaceId: UUID
     var newSession: () -> Void
     var newSessionInProjectFolder: () -> Void
     var newTerminal: () -> Void
+    /// Opens the picker, or closes it when it is already open.
+    var togglePicker: () -> Void
 }
 
 /// Hands back the NSWindow a view lives in.
@@ -40,28 +42,11 @@ struct WorkspaceWindow: View {
     @State private var mode: DetailMode = .single
     /// Identifies this window to the model, which never puts the shown session to sleep.
     @State private var windowToken = UUID()
+    /// ⇧⌘T: the card that asks where the new session runs.
+    @State private var picking = false
 
     var body: some View {
-        HStack(spacing: 0) {
-            Sidebar(workspaceId: workspaceId, selection: $selection, mode: $mode)
-                .frame(width: 260)
-            Rectangle().fill(Theme.divider).frame(width: 1)
-            VStack(spacing: 0) {
-                DetailToolbar(workspaceId: workspaceId, selection: selection, mode: $mode)
-                Rectangle().fill(Theme.divider).frame(height: 1)
-                switch mode {
-                case .single: SingleSession(session: model.session(selection), workspaceId: workspaceId)
-                case .grid: SessionGrid(workspaceId: workspaceId) { id in
-                    selection = id
-                    mode = .single
-                }
-                }
-            }
-        }
-        .background(Theme.background)
-        .ignoresSafeArea()
-        .navigationTitle(model.workspace(workspaceId)?.name ?? "Workspace")
-        .frame(minWidth: 860, minHeight: 520)
+        layout
         .onAppear {
             model.startWorkspace(workspaceId)
             if selection == nil { selection = preferredSelection() }
@@ -82,13 +67,47 @@ struct WorkspaceWindow: View {
         // reach the menu; the window registers itself and the menu asks for the key window instead.
         .background(WindowReader { window in
             model.register(WorkspaceActions(workspaceId: workspaceId, newSession: openSession,
-                                            newSessionInProjectFolder: openSessionInProjectFolder, newTerminal: openTerminal), for: window)
+                                            newSessionInProjectFolder: openSessionInProjectFolder, newTerminal: openTerminal,
+                                            togglePicker: togglePicker), for: window)
         })
         .onChange(of: model.focusRequest?.session) { _, _ in
             guard let request = model.focusRequest, request.workspace == workspaceId else { return }
             selection = request.session
             mode = .single
             model.focusRequest = nil
+        }
+    }
+
+    /// The window's contents; the behaviour (selection, focus, menu actions) hangs on it in `body`.
+    private var layout: some View {
+        HStack(spacing: 0) {
+            Sidebar(workspaceId: workspaceId, selection: $selection, mode: $mode)
+                .frame(width: 260)
+            Rectangle().fill(Theme.divider).frame(width: 1)
+            VStack(spacing: 0) {
+                DetailToolbar(workspaceId: workspaceId, selection: selection, mode: $mode)
+                Rectangle().fill(Theme.divider).frame(height: 1)
+                switch mode {
+                case .single: SingleSession(session: model.session(selection), workspaceId: workspaceId)
+                case .grid: SessionGrid(workspaceId: workspaceId) { id in
+                    selection = id
+                    mode = .single
+                }
+                }
+            }
+        }
+        .background(Theme.background)
+        .ignoresSafeArea()
+        .navigationTitle(model.workspace(workspaceId)?.name ?? "Workspace")
+        .frame(minWidth: 860, minHeight: 520)
+        .overlay { pickerOverlay }
+    }
+
+    @ViewBuilder private var pickerOverlay: some View {
+        if picking, let project = currentProject.flatMap({ model.project($0)?.project }) {
+            NewSessionPicker(project: project.name, folderName: URL(fileURLWithPath: project.path).lastPathComponent,
+                             remoteHost: model.config.remoteHost, choose: pick, dismiss: closePicker)
+                .transition(.opacity)
         }
     }
 
@@ -116,13 +135,43 @@ struct WorkspaceWindow: View {
         mode = .single
     }
 
-    /// ⇧⌘T: a plain terminal where the shown session works (its worktree included), like the toolbar button.
+    /// ⌃⌘T: a plain terminal where the shown session works (its worktree included), like the toolbar button.
     private func openTerminal() {
         guard let project = currentProject else { return }
         let folder = model.session(selection).flatMap { $0.projectId == project ? $0.cwd : nil }
         guard let runtime = model.newTerminal(projectId: project, folder: folder) else { return }
         selection = runtime.id
         mode = .single
+    }
+
+    // MARK: ⇧⌘T picker
+
+    /// ⇧⌘T again closes it. A workspace with no project has nowhere to open a session.
+    private func togglePicker() {
+        if picking { closePicker() } else if currentProject != nil { withAnimation(.easeOut(duration: 0.12)) { picking = true } }
+    }
+
+    /// The card takes the keyboard from the terminal; on the way out the terminal gets it back.
+    private func closePicker() {
+        withAnimation(.easeOut(duration: 0.12)) { picking = false }
+        DispatchQueue.main.async {
+            guard mode == .single, let view = model.session(selection)?.host.view, let window = view.window else { return }
+            window.makeFirstResponder(view)
+        }
+    }
+
+    private func pick(_ target: SessionTarget) {
+        let folderOfShown = currentProject.flatMap { project in
+            model.session(selection).flatMap { $0.projectId == project ? $0.cwd : nil }
+        }
+        closePicker()
+        if target.isNativeSession {
+            openSession()
+        } else if let project = currentProject,
+                  let runtime = model.newTargetSession(projectId: project, target: target, folder: folderOfShown) {
+            selection = runtime.id
+            mode = .single
+        }
     }
 
     private func preferredSelection() -> UUID? {

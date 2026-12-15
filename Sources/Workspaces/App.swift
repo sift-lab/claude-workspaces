@@ -114,7 +114,7 @@ private struct WorkspaceCommands: Commands {
     }
 }
 
-/// File menu: ⌘T, ⌥⌘T and ⇧⌘T act on the workspace window in front.
+/// File menu: ⌘T, ⌥⌘T, ⇧⌘T and ⌃⌘T act on the workspace window in front.
 private struct NewSessionItems: View {
     let model: AppModel
 
@@ -123,8 +123,10 @@ private struct NewSessionItems: View {
             .keyboardShortcut("t", modifiers: .command)
         Button("Nova sessão na pasta do projeto") { model.frontWindowActions?.newSessionInProjectFolder() }
             .keyboardShortcut("t", modifiers: [.command, .option])
-        Button("Novo terminal") { model.frontWindowActions?.newTerminal() }
+        Button("Nova sessão: Claude ou Astra…") { model.frontWindowActions?.togglePicker() }
             .keyboardShortcut("t", modifiers: [.command, .shift])
+        Button("Novo terminal") { model.frontWindowActions?.newTerminal() }
+            .keyboardShortcut("t", modifiers: [.command, .control])
     }
 }
 
