@@ -17,19 +17,22 @@ public struct SavedSession: Codable, Hashable, Identifiable, Sendable {
     public var cwd: String?
     /// A plain shell instead of Claude, reopened in `cwd`.
     public var terminal: Bool
+    /// For a terminal that runs a CLI (Astra, or a CLI on the rented Mac): what it reopens with.
+    public var target: SessionTarget?
     /// What the current task is about; nil until its first prompt, and again after a /clear.
     public var title: SessionTitle?
     /// Tab names of the tasks this session had before a /clear, newest first.
     public var titleHistory: [String]
 
     public init(id: UUID, label: String, claudeSessionId: String? = nil, worktree: String? = nil, cwd: String? = nil,
-                terminal: Bool = false, title: SessionTitle? = nil, titleHistory: [String] = []) {
+                terminal: Bool = false, target: SessionTarget? = nil, title: SessionTitle? = nil, titleHistory: [String] = []) {
         self.id = id
         self.label = label
         self.claudeSessionId = claudeSessionId
         self.worktree = worktree
         self.cwd = cwd
         self.terminal = terminal
+        self.target = target
         self.title = title
         self.titleHistory = titleHistory
     }
@@ -42,6 +45,8 @@ public struct SavedSession: Codable, Hashable, Identifiable, Sendable {
         worktree = try c.decodeIfPresent(String.self, forKey: .worktree)
         cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
         terminal = try c.decodeIfPresent(Bool.self, forKey: .terminal) ?? false
+        // A value this version does not know is a plain terminal, not a configuration that fails to load.
+        target = (try? c.decodeIfPresent(SessionTarget.self, forKey: .target)) ?? nil
         title = try c.decodeIfPresent(SessionTitle.self, forKey: .title)
         titleHistory = try c.decodeIfPresent([String].self, forKey: .titleHistory) ?? []
     }
@@ -106,6 +111,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var disabledTools: [String]
     /// Command used to start Claude Code; resolved by the login shell, so `claude` is enough.
     public var claudeCommand: String
+    /// The `ssh` host of the rented Mac, for the sessions the ⇧⌘T picker opens there.
+    public var remoteHost: String
     /// Minutes before a quiet, hidden session is frozen (SIGSTOP); 0 turns it off.
     public var freezeAfterMinutes: Int
     /// Minutes before it is hibernated (process ended, resumed on open); 0 turns it off.
@@ -124,7 +131,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public init(workspaces: [Workspace] = [], notifyWhenWaiting: Bool = true, reopenSessions: Bool = true,
                 disabledTools: [String] = AppConfig.defaultDisabledTools, claudeCommand: String = "claude",
                 freezeAfterMinutes: Int = 2, hibernateAfterMinutes: Int = 30, generateTitles: Bool = true,
-                titleModel: String = "haiku", accounts: [ClaudeAccount] = [], activeAccount: String? = nil) {
+                titleModel: String = "haiku", accounts: [ClaudeAccount] = [], activeAccount: String? = nil,
+                remoteHost: String = SessionTarget.defaultRemoteHost) {
         self.workspaces = workspaces
         self.notifyWhenWaiting = notifyWhenWaiting
         self.reopenSessions = reopenSessions
@@ -136,6 +144,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.titleModel = titleModel
         self.accounts = accounts
         self.activeAccount = activeAccount
+        self.remoteHost = remoteHost
     }
 
     /// The account sessions start in. With no accounts set, Claude Code's default login, named `fallback`.
@@ -157,6 +166,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         titleModel = try c.decodeIfPresent(String.self, forKey: .titleModel) ?? "haiku"
         accounts = try c.decodeIfPresent([ClaudeAccount].self, forKey: .accounts) ?? []
         activeAccount = try c.decodeIfPresent(String.self, forKey: .activeAccount)
+        remoteHost = try c.decodeIfPresent(String.self, forKey: .remoteHost) ?? SessionTarget.defaultRemoteHost
     }
 }
 

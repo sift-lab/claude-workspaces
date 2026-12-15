@@ -386,10 +386,23 @@ final class AppModel {
         return launch(saved: saved, project: project, workspaceId: workspace.id)
     }
 
+    /// A tab that runs Astra, or either CLI on the rented Mac, from the ⇧⌘T picker. These are terminals:
+    /// no hooks, no MCP, no tokens. Claude on this Mac is `newSession`, the app's own session.
+    @discardableResult
+    func newTargetSession(projectId: UUID, target: SessionTarget, folder: String? = nil) -> SessionRuntime? {
+        guard !target.isNativeSession, let (workspace, project) = project(projectId) else { return nil }
+        let folder = folder.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? project.path
+        let place = Git.branch(at: folder) ?? URL(fileURLWithPath: folder).lastPathComponent
+        let saved = SavedSession(id: UUID(), label: "\(target.tabName) · \(place)", cwd: folder, terminal: true, target: target)
+        updateProject(projectId) { $0.savedSessions.append(saved) }
+        return launch(saved: saved, project: project, workspaceId: workspace.id)
+    }
+
     @discardableResult
     private func launch(saved: SavedSession, project: Project, workspaceId: UUID, prompt: String? = nil) -> SessionRuntime {
         let runtime = SessionRuntime(id: saved.id, workspaceId: workspaceId, projectId: project.id,
-                                     label: saved.label, worktree: saved.worktree, isTerminal: saved.terminal)
+                                     label: saved.label, worktree: saved.worktree, isTerminal: saved.terminal,
+                                     target: saved.terminal ? saved.target : nil)
         runtime.conversation = ConversationTracker(saved: saved.claudeSessionId)
         runtime.cwd = saved.cwd
         runtime.title = saved.title
@@ -410,7 +423,8 @@ final class AppModel {
         }
         if runtime.isTerminal {
             let folder = runtime.cwd.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? project.path
-            startShell(runtime, in: folder, environment: loginEnvironment)
+            let script = runtime.target?.script(folder: folder, project: project.path, remoteHost: config.remoteHost)
+            startShell(runtime, in: folder, environment: loginEnvironment, script: script)
             return
         }
         let resumeId = runtime.conversation.resumable
@@ -496,7 +510,8 @@ final class AppModel {
         startShell(runtime, in: folder, environment: loginEnvironment)
     }
 
-    private func startShell(_ runtime: SessionRuntime, in folder: String, environment: [String: String]) {
+    /// `script` is what a picker tab runs (a CLI, then the shell it leaves behind); nil is a plain login shell.
+    private func startShell(_ runtime: SessionRuntime, in folder: String, environment: [String: String], script: String? = nil) {
         runtime.shellOnly = true
         runtime.sleep = .awake
         runtime.status = .idle
@@ -510,8 +525,12 @@ final class AppModel {
                 self?.updateBadge()
             }
         }
-        runtime.host.start(executable: environment["SHELL"] ?? "/bin/zsh", arguments: ["-l"],
-                           environment: environment, directory: folder)
+        if let script {
+            runtime.host.start(script: script, environment: environment)
+        } else {
+            runtime.host.start(executable: environment["SHELL"] ?? "/bin/zsh", arguments: ["-l"],
+                               environment: environment, directory: folder)
+        }
     }
 
     // MARK: Sleep

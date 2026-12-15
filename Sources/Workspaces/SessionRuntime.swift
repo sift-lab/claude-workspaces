@@ -10,6 +10,8 @@ final class SessionRuntime: Identifiable {
     let projectId: UUID
     /// A plain shell opened by the person, not a Claude session.
     let isTerminal: Bool
+    /// For a terminal that runs a CLI (Astra, or a CLI on the rented Mac); nil for a plain shell.
+    let target: SessionTarget?
     var label: String
     var status: SessionStatus = .working
     /// Phrase from `set_status`, or what the last tool did (PostToolUse).
@@ -62,11 +64,13 @@ final class SessionRuntime: Identifiable {
 
     @ObservationIgnored let host = TerminalHost()
 
-    init(id: UUID, workspaceId: UUID, projectId: UUID, label: String, worktree: String?, isTerminal: Bool = false) {
+    init(id: UUID, workspaceId: UUID, projectId: UUID, label: String, worktree: String?, isTerminal: Bool = false,
+         target: SessionTarget? = nil) {
         self.id = id
         self.workspaceId = workspaceId
         self.projectId = projectId
         self.isTerminal = isTerminal
+        self.target = target
         self.label = label
         self.worktree = worktree
     }
@@ -87,7 +91,10 @@ final class SessionRuntime: Identifiable {
     /// Shown under the name: why it waits, or what it is doing.
     var detail: String {
         if sleep != .awake { return sleep == .frozen ? "Congelada, volta na hora ao abrir" : "Hibernando, retoma ao abrir" }
-        if isTerminal { return status == .ended ? "Terminal encerrado" : "Terminal" }
+        if isTerminal {
+            let name = target?.title ?? "Terminal"
+            return status == .ended ? "\(name) encerrado" : name
+        }
         if status == .waiting, let message { return message }
         if status == .working, let activity { return activity }
         return status.label
