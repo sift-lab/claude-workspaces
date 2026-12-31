@@ -17,24 +17,31 @@ public struct SavedSession: Codable, Hashable, Identifiable, Sendable {
     public var cwd: String?
     /// A plain shell instead of Claude, reopened in `cwd`.
     public var terminal: Bool
+    /// The agent of a session of the app's own; what a terminal runs is in `target`.
+    public var agent: AgentSide
     /// For a terminal that runs a CLI (Astra, or a CLI on the rented Mac): what it reopens with.
     public var target: SessionTarget?
     /// What the current task is about; nil until its first prompt, and again after a /clear.
     public var title: SessionTitle?
     /// Tab names of the tasks this session had before a /clear, newest first.
     public var titleHistory: [String]
+    /// The last name the app gave the conversation inside Claude Code, or took from it.
+    public var conversationName: String?
 
     public init(id: UUID, label: String, claudeSessionId: String? = nil, worktree: String? = nil, cwd: String? = nil,
-                terminal: Bool = false, target: SessionTarget? = nil, title: SessionTitle? = nil, titleHistory: [String] = []) {
+                terminal: Bool = false, agent: AgentSide = .claude, target: SessionTarget? = nil, title: SessionTitle? = nil, titleHistory: [String] = [],
+                conversationName: String? = nil) {
         self.id = id
         self.label = label
         self.claudeSessionId = claudeSessionId
         self.worktree = worktree
         self.cwd = cwd
         self.terminal = terminal
+        self.agent = agent
         self.target = target
         self.title = title
         self.titleHistory = titleHistory
+        self.conversationName = conversationName
     }
 
     public init(from decoder: Decoder) throws {
@@ -45,10 +52,12 @@ public struct SavedSession: Codable, Hashable, Identifiable, Sendable {
         worktree = try c.decodeIfPresent(String.self, forKey: .worktree)
         cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
         terminal = try c.decodeIfPresent(Bool.self, forKey: .terminal) ?? false
+        agent = (try? c.decodeIfPresent(AgentSide.self, forKey: .agent)) ?? .claude
         // A value this version does not know is a plain terminal, not a configuration that fails to load.
         target = (try? c.decodeIfPresent(SessionTarget.self, forKey: .target)) ?? nil
         title = try c.decodeIfPresent(SessionTitle.self, forKey: .title)
         titleHistory = try c.decodeIfPresent([String].self, forKey: .titleHistory) ?? []
+        conversationName = try c.decodeIfPresent(String.self, forKey: .conversationName)
     }
 }
 
@@ -145,6 +154,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.accounts = accounts
         self.activeAccount = activeAccount
         self.remoteHost = remoteHost
+    }
+
+    /// Every folder Claude Code keeps conversations in. With no accounts set, the one of its default login.
+    public var conversationRoots: [URL] {
+        (accounts.isEmpty ? [ClaudeAccount(name: "")] : accounts).map { URL(fileURLWithPath: $0.conversationsPath) }
     }
 
     /// The account sessions start in. With no accounts set, Claude Code's default login, named `fallback`.

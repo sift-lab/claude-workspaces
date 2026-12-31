@@ -5,18 +5,18 @@ import WorkspacesCore
 
 /// Owns one session's terminal view and the process running in it. Lives as long as the session,
 /// so switching sessions or closing the window never kills the process.
-final class TerminalHost: NSObject, LocalProcessTerminalViewDelegate {
+final class TerminalHost: NSObject {
     static let scrollbackLines = 3000
 
-    let view: LocalProcessTerminalView
+    let view: SessionTerminalView
     var onTerminated: (() -> Void)?
     private(set) var isRunning = false
     private(set) var isFrozen = false
 
     override init() {
-        view = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        view = SessionTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         super.init()
-        view.processDelegate = self
+        view.onExit = { [weak self] in self?.processExited() }
         view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         view.wantsLayer = true
         view.layer?.backgroundColor = NSColor.black.cgColor
@@ -44,7 +44,7 @@ final class TerminalHost: NSObject, LocalProcessTerminalViewDelegate {
     /// Starts a program directly, without a shell in between.
     func start(executable: String, arguments: [String], environment: [String: String], directory: String) {
         view.startProcess(executable: executable, args: arguments, environment: Self.terminalEnvironment(environment),
-                          execName: nil, currentDirectory: directory)
+                          currentDirectory: directory)
         isRunning = true
         isFrozen = false
     }
@@ -117,6 +117,9 @@ final class TerminalHost: NSObject, LocalProcessTerminalViewDelegate {
         view.feed(text: text)
     }
 
+    /// Empties what is on screen; the history above it stays.
+    func clearScreen() { view.feed(text: "\u{1b}[2J\u{1b}[H") }
+
     func terminate() {
         guard isRunning, let pid else { isRunning = false; return }
         // A stopped process keeps SIGTERM pending; wake it so it can exit cleanly.
@@ -174,11 +177,7 @@ final class TerminalHost: NSObject, LocalProcessTerminalViewDelegate {
         return ch == "\u{0}" ? " " : ch
     }
 
-    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
-    func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
-    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
-
-    func processTerminated(source: TerminalView, exitCode: Int32?) {
+    private func processExited() {
         isRunning = false
         isFrozen = false
         DispatchQueue.main.async { self.onTerminated?() }

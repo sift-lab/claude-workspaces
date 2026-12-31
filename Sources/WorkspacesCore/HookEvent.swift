@@ -11,6 +11,8 @@ public struct HookUpdate: Equatable, Sendable {
     public var cwd: String?
     /// The conversation's .jsonl, as Claude Code reports it.
     public var transcriptPath: String?
+    /// The name the conversation has in Claude Code (`/rename`, `/resume`), when it has one.
+    public var sessionTitle: String?
     /// SessionStart only: "startup", "resume", "clear", "compact" or "fork".
     public var source: String?
     /// True when the event starts a new task, so the old activity phrase no longer applies.
@@ -21,6 +23,8 @@ public struct HookUpdate: Equatable, Sendable {
     public var prompt: String?
     /// PostToolUse only: what the tool did, in a few words ("Rodando os testes", "Editando App.swift").
     public var activity: String?
+    /// Stop only: the last thing the agent said.
+    public var reply: String?
     /// StopFailure only: the API error the turn ended on ("rate_limit", "overloaded"...).
     public var failure: String?
 
@@ -53,6 +57,8 @@ public enum HookEvent {
         var update = HookUpdate(event: event, status: nil, claudeSessionId: payload["session_id"]?.stringValue,
                                 cwd: payload["cwd"]?.stringValue, transcriptPath: payload["transcript_path"]?.stringValue)
 
+        update.sessionTitle = payload["session_title"]?.stringValue
+
         switch event {
         case "SessionStart":
             update.status = .idle
@@ -77,8 +83,15 @@ public enum HookEvent {
                 update.status = .waiting
                 update.message = message
             }
+        case "PermissionRequest":
+            // Codex only: it asks before a command, where Claude Code sends a Notification.
+            update.status = .waiting
+            let input = payload["tool_input"]
+            let asked = input?["description"]?.stringValue ?? input?["command"]?.stringValue ?? payload["tool_name"]?.stringValue
+            update.message = asked.map { "Pede permissão: " + SessionTitle.clean($0, limit: 90) } ?? "Pede permissão"
         case "Stop":
             update.status = .done
+            update.reply = payload["last_assistant_message"]?.stringValue
         case "StopFailure":
             // The turn ended on an API error instead of Stop: a spent limit ends it as "rate_limit".
             update.status = .done

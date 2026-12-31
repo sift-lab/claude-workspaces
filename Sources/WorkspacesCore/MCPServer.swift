@@ -41,7 +41,7 @@ public enum WorkspaceTools {
     public static let all: [ToolDefinition] = [
         ToolDefinition(
             name: "list_sessions",
-            description: "Lists the Claude Code sessions open in the Workspaces app, grouped by workspace and project, with each one's state and id. Use it before open_session or send_message.",
+            description: "Lists the Claude Code and Codex sessions open in the Workspaces app, grouped by workspace and project, with each one's state and id. Use it before open_session or send_message.",
             inputSchema: schema(["all_workspaces": ("boolean", "Include every workspace, not only this session's.")])
         ),
         ToolDefinition(
@@ -76,6 +76,36 @@ public enum WorkspaceTools {
             description: "Closes another session of the same workspace that has finished or is idle. Refused while it is working or waiting, or while its worktree has changes not committed (git status shows anything modified or untracked). Logged in closes.jsonl; the conversation's transcript stays on disk.",
             inputSchema: schema(["session": ("string", "Session id (or its prefix) from list_sessions.")], required: ["session"], closed: true)
         ),
+        ToolDefinition(
+            name: "delegate",
+            description: "Hands tasks to new sessions of Codex or Claude Code, one session per task, each in its own copy of the code (git worktree) and two running at a time. Use it when the person asks to delegate, or to have the other agent do something. Each task must stand on its own: say what to do, where, and what not to touch. The changes come back only when the person accepts them in the app; you cannot accept them. The answer gives, per task, a file that appears when it stops, so you can wait without polling.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tasks": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "minItems": .number(1), "maxItems": .number(12),
+                                      "description": .string("The tasks, one per session, in the language the person uses.")]),
+                    "agent": .object(["type": .string("string"), "enum": .array([.string("codex"), .string("claude")]),
+                                      "description": .string("Who does them. Omit for the other agent.")]),
+                    "context": .object(["type": .string("string"), "enum": .array([.string("none"), .string("summary"), .string("full")]),
+                                        "description": .string("How much of this conversation goes along. Default none: the task text alone.")]),
+                    "done_when": .object(["type": .string("string"), "description": .string("When a task counts as done. Default: the tests of what changed pass.")]),
+                ]),
+                "required": .array([.string("tasks")]),
+            ])
+        ),
+        ToolDefinition(
+            name: "delegations",
+            description: "Tells how the tasks this session delegated are going: state, question, what changed, tests, files and the folder of each copy.",
+            inputSchema: schema([:])
+        ),
+        ToolDefinition(
+            name: "reply_delegation",
+            description: "Answers the question of a delegated task, or sends it back with a correction. Answer only what the conversation with the person already settles; otherwise ask the person. A permission request can only be answered by the person.",
+            inputSchema: schema([
+                "delegation": ("string", "Task id (or its prefix) from delegations."),
+                "text": ("string", "The answer or the correction."),
+            ], required: ["delegation", "text"])
+        ),
     ]
 
     /// The arguments a closed tool does not take: anything beyond the allowed ones is refused.
@@ -89,7 +119,7 @@ public enum WorkspaceTools {
 public final class MCPServer {
     public static let supportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
-    public static let appInstructions = "This session runs inside the Workspaces app, next to other Claude Code sessions. Use set_status at the start of long steps; use list_sessions to see sibling sessions."
+    public static let appInstructions = "This session runs inside the Workspaces app, next to other Claude Code and Codex sessions. Use set_status at the start of long steps; use list_sessions to see sibling sessions; use delegate when the person wants work done by other sessions."
 
     private let enabledTools: () -> [String]?
     private let callTool: (String, JSONValue) -> ToolResult

@@ -356,6 +356,9 @@ private struct ClaudePane: View {
         "open_session": ("Abrir outra sessão", "Num projeto do workspace, com branch ou worktree"),
         "send_message": ("Mandar recado", "Digita na caixa de outra sessão, sem enviar"),
         "notify": ("Pedir sua atenção", "Notificação com uma frase"),
+        "delegate": ("Delegar tarefas", "Cada tarefa vira uma sessão, numa cópia do código"),
+        "delegations": ("Acompanhar o que delegou", "Estado, resultado e perguntas de cada tarefa"),
+        "reply_delegation": ("Responder uma tarefa", "Responde a uma pergunta ou devolve para corrigir; aceitar é só com você"),
         "close_session": ("Fechar sessões", "Encerra uma sessão parada do mesmo workspace, só sem mudança fora de commit"),
     ]
 
@@ -371,7 +374,7 @@ private struct ClaudePane: View {
                             .font(.system(size: 12)).foregroundStyle(Theme.support)
                     }
                 }
-                FormRow(title: "Hooks e MCP", subtitle: "Cada sessão aberta pelo app já recebe os dois; seu ~/.claude fica como está") {
+                FormRow(title: "Hooks e MCP", subtitle: "Cada sessão aberta pelo app já recebe os dois; seu ~/.claude e seu ~/.codex ficam como estão") {
                     EmptyView()
                 }
                 FormRow(title: "Comando", subtitle: "Resolvido pelo seu shell de login", last: true) {

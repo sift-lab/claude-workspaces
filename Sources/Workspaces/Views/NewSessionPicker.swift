@@ -104,7 +104,7 @@ struct NewSessionPicker: View {
     private func summary(_ target: SessionTarget) -> String {
         switch target {
         case .claudeLocal: return "Sessão completa do app, com estado, tokens e retomada"
-        case .astraLocal: return "Terminal com o Codex, modelo Astra"
+        case .astraLocal: return "Sessão completa do app no Codex, com estado, contexto e retomada"
         case .claudeRemote, .astraRemote:
             return "Terminal via ssh em \(SessionTarget.validHost(remoteHost)), pasta \(SessionTarget.remoteRoot)/\(folderName)"
         }

@@ -4,7 +4,7 @@ import WorkspacesCore
 
 enum DetailMode: Hashable { case single, grid }
 
-/// What a workspace window can open, for the ⌘T, ⌥⌘T, ⇧⌘T and ⌃⌘T menu items.
+/// What a workspace window can do, for the ⌘T, ⌥⌘T, ⇧⌘T, ⌃⌘T, ⌘E, ⌘P, ⌘D and ⇧⌘D menu items.
 struct WorkspaceActions {
     var workspaceId: UUID
     var newSession: () -> Void
@@ -12,6 +12,22 @@ struct WorkspaceActions {
     var newTerminal: () -> Void
     /// Opens the picker, or closes it when it is already open.
     var togglePicker: () -> Void
+    /// Goes from Claude to Codex or back.
+    var toggleSide: () -> Void
+    /// ⌘P, ⌘D and ⇧⌘D: each opens its panel, or closes it.
+    var pullContext: () -> Void
+    var delegate: () -> Void
+    var follow: () -> Void
+}
+
+/// The card over the window, one at a time.
+private enum WindowPanel: Equatable {
+    /// ⇧⌘T: where the new session runs.
+    case picker
+    case pull
+    case delegate
+    /// The task to show first; nil goes to the one that needs the person.
+    case follow(UUID?)
 }
 
 /// Hands back the NSWindow a view lives in.
@@ -42,25 +58,35 @@ struct WorkspaceWindow: View {
     @State private var mode: DetailMode = .single
     /// Identifies this window to the model, which never puts the shown session to sleep.
     @State private var windowToken = UUID()
-    /// ⇧⌘T: the card that asks where the new session runs.
-    @State private var picking = false
+    @State private var panel: WindowPanel?
+    /// What a panel just did, said for a few seconds over the terminal.
+    @State private var note: String?
+    /// Claude or Codex, and what each one last showed.
+    @State private var sides = SideMemory()
 
     var body: some View {
         layout
         .onAppear {
             model.startWorkspace(workspaceId)
-            if selection == nil { selection = preferredSelection() }
+            if selection == nil { selection = sides.replacement(in: entries, closed: false) }
+            remember(selection)
             reportVisible()
         }
         .onChange(of: model.sessions.map(\.id)) { _, ids in
             if let current = selection, ids.contains(current) { return }
-            selection = preferredSelection()
+            selection = sides.replacement(in: entries, closed: selection != nil)
         }
-        .onChange(of: selection) { _, id in
+        .onChange(of: selection) { old, id in
+            remember(id)
+            // Leaving a session and its tasks puts the accepted ones away.
+            if let left = model.delegations.root(old), left != model.delegations.root(id) { model.delegations.left(left) }
             if let id { model.markSeen(id) }
             reportVisible()
         }
         .onChange(of: mode) { _, _ in reportVisible() }
+        .onChange(of: model.delegations.notice) { _, notice in
+            if let notice, notice.workspace == workspaceId { say(notice.text) }
+        }
         .onChange(of: model.requestedMode) { _, requested in if let requested { mode = requested } }
         .onDisappear { model.setVisible(window: windowToken, session: nil) }
         // The terminal (an AppKit view) holds the keyboard focus, so SwiftUI's focused values never
@@ -68,7 +94,8 @@ struct WorkspaceWindow: View {
         .background(WindowReader { window in
             model.register(WorkspaceActions(workspaceId: workspaceId, newSession: openSession,
                                             newSessionInProjectFolder: openSessionInProjectFolder, newTerminal: openTerminal,
-                                            togglePicker: togglePicker), for: window)
+                                            togglePicker: togglePicker, toggleSide: { goTo(sides.side.other) },
+                                            pullContext: { toggle(.pull) }, delegate: { toggle(.delegate) }, follow: { follow(nil) }), for: window)
         })
         .onChange(of: model.focusRequest?.session) { _, _ in
             guard let request = model.focusRequest, request.workspace == workspaceId else { return }
@@ -81,14 +108,17 @@ struct WorkspaceWindow: View {
     /// The window's contents; the behaviour (selection, focus, menu actions) hangs on it in `body`.
     private var layout: some View {
         HStack(spacing: 0) {
-            Sidebar(workspaceId: workspaceId, selection: $selection, mode: $mode)
+            Sidebar(workspaceId: workspaceId, side: sides.side, goTo: goTo, selection: $selection, mode: $mode, follow: follow)
                 .frame(width: 260)
             Rectangle().fill(Theme.divider).frame(width: 1)
             VStack(spacing: 0) {
-                DetailToolbar(workspaceId: workspaceId, selection: selection, mode: $mode)
+                DetailToolbar(workspaceId: workspaceId, side: sides.side, project: currentProject, selection: selection, mode: $mode,
+                              pull: { toggle(.pull) }, delegate: { toggle(.delegate) }, open: { selection = $0 })
                 Rectangle().fill(Theme.divider).frame(height: 1)
                 switch mode {
-                case .single: SingleSession(session: model.session(selection), workspaceId: workspaceId)
+                case .single: SingleSession(session: model.session(selection), workspaceId: workspaceId, side: sides.side,
+                                           project: shownProject, newSession: openSession, pull: { toggle(.pull) }, follow: follow)
+                                           .overlay(alignment: .bottom) { noteOverlay }
                 case .grid: SessionGrid(workspaceId: workspaceId) { id in
                     selection = id
                     mode = .single
@@ -100,13 +130,53 @@ struct WorkspaceWindow: View {
         .ignoresSafeArea()
         .navigationTitle(model.workspace(workspaceId)?.name ?? "Workspace")
         .frame(minWidth: 860, minHeight: 520)
-        .overlay { pickerOverlay }
+        .overlay { panelOverlay }
     }
 
-    @ViewBuilder private var pickerOverlay: some View {
-        if picking, let project = currentProject.flatMap({ model.project($0)?.project }) {
-            NewSessionPicker(project: project.name, folderName: URL(fileURLWithPath: project.path).lastPathComponent,
-                             remoteHost: model.config.remoteHost, choose: pick, dismiss: closePicker)
+    @ViewBuilder private var panelOverlay: some View {
+        switch panel {
+        case .picker:
+            if let project = shownProject {
+                NewSessionPicker(project: project.name, folderName: URL(fileURLWithPath: project.path).lastPathComponent,
+                                 remoteHost: model.config.remoteHost, choose: pick, dismiss: closePanel)
+                    .transition(.opacity)
+            }
+        case .pull:
+            if let project = shownProject {
+                PullContextPanel(target: shownAgent, side: shownAgent?.agent ?? sides.side, project: project, pulled: receive, dismiss: closePanel)
+                    .transition(.opacity)
+            }
+        case .delegate:
+            if let parent = delegating {
+                DelegatePanel(parent: parent, sent: { count, side in
+                    closePanel()
+                    say(count == 1 ? "1 tarefa foi para o \(side.name)." : "\(count) tarefas foram para o \(side.name).")
+                }, dismiss: closePanel)
+                .transition(.opacity)
+            }
+        case .follow(let first):
+            if let parent = model.delegations.root(selection) {
+                FollowPanel(parent: parent, first: first, open: { id in
+                    selection = id
+                    mode = .single
+                    closePanel()
+                }, dismiss: closePanel)
+                .transition(.opacity)
+            }
+        case nil: EmptyView()
+        }
+    }
+
+    @ViewBuilder private var noteOverlay: some View {
+        if let note {
+            Text(note)
+                .font(.system(size: 12)).foregroundStyle(Theme.support)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(Capsule().fill(Theme.surface))
+                .overlay(Capsule().stroke(Theme.border, lineWidth: 1))
+                // Above the prompt, where the text it talks about is.
+                .padding(.bottom, 96)
+                .allowsHitTesting(false)
                 .transition(.opacity)
         }
     }
@@ -115,22 +185,58 @@ struct WorkspaceWindow: View {
         model.setVisible(window: windowToken, session: mode == .single ? selection : nil)
     }
 
-    /// The project of the session on screen, or the workspace's first project.
+    /// The project of the session on screen (or of the last one, on a side with none), or the workspace's first.
     private var currentProject: UUID? {
-        model.session(selection)?.projectId ?? model.workspace(workspaceId)?.projects.first?.id
+        let projects = model.workspace(workspaceId)?.projects ?? []
+        return model.session(selection)?.projectId ?? projects.first { $0.id == sides.project }?.id ?? projects.first?.id
     }
 
-    /// ⌘T: a new Claude session where the shown one works (its worktree included), shown right away.
-    private func openSession() {
-        let shown = model.session(selection)
-        guard let runtime = shown.map(model.newSession(besides:)) ?? currentProject.flatMap({ model.newSession(projectId: $0) }) else { return }
+    private var shownProject: Project? { currentProject.flatMap { model.project($0)?.project } }
+
+    /// The Claude or Codex session on screen; nil on an empty side or a plain terminal.
+    private var shownAgent: SessionRuntime? { model.session(selection).flatMap { $0.side == nil ? nil : $0 } }
+
+    /// Who delegates: a task's tasks belong to the session at the top.
+    private var delegating: SessionRuntime? { shownAgent.map { model.delegations.parent(of: $0) ?? $0 } }
+
+    // MARK: Claude and Codex
+
+    private var entries: [SideMemory.Entry] { model.sessions(inWorkspace: workspaceId).map(\.sideEntry) }
+
+    private func remember(_ id: UUID?) {
+        guard let session = model.session(id) else { return }
+        // A task opened from its parent stays under it: the sidebar does not go to the other side.
+        if let parent = model.delegations.parent(of: session), parent.agent == sides.side { return }
+        sides.shown(session.sideEntry)
+    }
+
+    /// ⌘E and the switch in the sidebar: the same project, in the session that side last showed.
+    private func goTo(_ side: AgentSide) {
+        panel = nil
+        mode = .single
+        if let shown = shownAgent, shown.agent == side, sides.side != side {
+            // A task of the other side, seen under its parent: it is already the one to show there.
+            sides.shown(shown.sideEntry)
+            return
+        }
+        selection = sides.go(to: side, in: entries)
+    }
+
+    /// ⌘T: a new session of the side on screen, where the shown one works (its worktree included).
+    private func openSession() { openSession(sides.side) }
+
+    private func openSession(_ side: AgentSide) {
+        guard let project = currentProject,
+              let runtime = model.newSession(side: side, projectId: project, besides: delegating ?? model.session(selection)) else { return }
+        panel = nil
         selection = runtime.id
         mode = .single
     }
 
-    /// ⌥⌘T: a new Claude session in the project folder itself, whatever the shown one is on.
+    /// ⌥⌘T: a new session of the side on screen in the project folder itself, whatever the shown one is on.
     private func openSessionInProjectFolder() {
-        guard let project = currentProject, let runtime = model.newSession(projectId: project, mode: .folder) else { return }
+        guard let project = currentProject, let runtime = model.newSession(side: sides.side, projectId: project, mode: .folder) else { return }
+        panel = nil
         selection = runtime.id
         mode = .single
     }
@@ -140,33 +246,86 @@ struct WorkspaceWindow: View {
         guard let project = currentProject else { return }
         let folder = model.session(selection).flatMap { $0.projectId == project ? $0.cwd : nil }
         guard let runtime = model.newTerminal(projectId: project, folder: folder) else { return }
+        panel = nil
         selection = runtime.id
         mode = .single
     }
 
-    // MARK: ⇧⌘T picker
+    // MARK: Panels
 
     /// ⇧⌘T again closes it. A workspace with no project has nowhere to open a session.
-    private func togglePicker() {
-        if picking { closePicker() } else if currentProject != nil { withAnimation(.easeOut(duration: 0.12)) { picking = true } }
+    private func togglePicker() { toggle(.picker) }
+
+    private func toggle(_ next: WindowPanel) {
+        if panel == next { return closePanel() }
+        guard currentProject != nil else { return }
+        if next == .delegate, delegating == nil {
+            openSession(sides.side)
+            guard delegating != nil else { return }
+            // The new terminal takes the keyboard when it comes on screen; the panel's field comes after it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { show(next) }
+        } else {
+            show(next)
+        }
+    }
+
+    private func show(_ next: WindowPanel) {
+        note = nil
+        withAnimation(.easeOut(duration: 0.12)) { panel = next }
+    }
+
+    /// ⇧⌘D and the rows of the tasks. With nothing delegated there is nothing to follow, so it offers to delegate.
+    private func follow(_ task: UUID?) {
+        if case .follow = panel, task == nil { return closePanel() }
+        // A row in the sidebar may belong to a session that is not the one on screen.
+        if let parent = model.delegations.delegation(task)?.parent, parent != model.delegations.root(selection) {
+            selection = parent
+            mode = .single
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { show(.follow(task)) }
+        } else if model.delegations.of(parent: model.delegations.root(selection)).isEmpty {
+            toggle(.delegate)
+        } else {
+            show(.follow(task))
+        }
     }
 
     /// The card takes the keyboard from the terminal; on the way out the terminal gets it back.
-    private func closePicker() {
-        withAnimation(.easeOut(duration: 0.12)) { picking = false }
+    private func closePanel() {
+        withAnimation(.easeOut(duration: 0.12)) { panel = nil }
         DispatchQueue.main.async {
             guard mode == .single, let view = model.session(selection)?.host.view, let window = view.window else { return }
             window.makeFirstResponder(view)
         }
     }
 
+    private func say(_ text: String) {
+        withAnimation(.easeOut(duration: 0.12)) { note = text }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            if note == text { withAnimation(.easeOut(duration: 0.2)) { note = nil } }
+        }
+    }
+
+    /// The context is ready: its mention goes to the prompt of the session on screen, or of a new one.
+    private func receive(_ package: ContextSource.Package, from file: ConversationFile) {
+        if shownAgent == nil { openSession(sides.side) }
+        guard let target = shownAgent else { return closePanel() }
+        if !target.hasConversation, target.title == nil {
+            model.titler.rename(target, tab: file.title, full: file.title, keep: false)
+        }
+        mode = .single
+        model.prefill(ContextPackage.mention(package.paths), in: target)
+        closePanel()
+        say("Contexto de “\(file.title)” na caixa. Escreva o pedido e aperte Enter.")
+    }
+
     private func pick(_ target: SessionTarget) {
         let folderOfShown = currentProject.flatMap { project in
             model.session(selection).flatMap { $0.projectId == project ? $0.cwd : nil }
         }
-        closePicker()
+        closePanel()
         if target.isNativeSession {
-            openSession()
+            openSession(.claude)
         } else if let project = currentProject,
                   let runtime = model.newTargetSession(projectId: project, target: target, folder: folderOfShown) {
             selection = runtime.id
@@ -174,18 +333,17 @@ struct WorkspaceWindow: View {
         }
     }
 
-    private func preferredSelection() -> UUID? {
-        let sessions = model.sessions(inWorkspace: workspaceId)
-        return (sessions.first(where: \.needsYou) ?? sessions.first)?.id
-    }
 }
 
 // MARK: Sidebar
 
 private struct Sidebar: View {
     let workspaceId: UUID
+    let side: AgentSide
+    let goTo: (AgentSide) -> Void
     @Binding var selection: UUID?
     @Binding var mode: DetailMode
+    let follow: (UUID?) -> Void
     @Environment(AppModel.self) private var model
     @State private var collapsed: Set<UUID> = []
     @State private var renaming: SessionRuntime?
@@ -195,7 +353,10 @@ private struct Sidebar: View {
             Color.clear.frame(height: 44)
             WorkspaceSwitcher(workspaceId: workspaceId)
                 .padding(.horizontal, 10)
-                .padding(.bottom, 12)
+                .padding(.bottom, 8)
+            SideSwitch(side: side, waiting: waitingElsewhere, goTo: goTo)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 14)
             SectionLabel(text: "Projetos")
                 .padding(.horizontal, 20)
                 .padding(.bottom, 6)
@@ -204,8 +365,9 @@ private struct Sidebar: View {
                     ForEach(model.workspace(workspaceId)?.projects ?? []) { project in
                         projectHeader(project)
                         if !collapsed.contains(project.id) {
-                            ForEach(model.sessions(inProject: project.id)) { session in
+                            ForEach(listed(project.id)) { session in
                                 sessionRow(session)
+                                ForEach(tasks(of: session)) { taskRow($0) }
                             }
                         }
                     }
@@ -232,8 +394,66 @@ private struct Sidebar: View {
         }
     }
 
+    /// The sessions of this side, and the plain terminals, which belong to both. A task goes under its
+    /// parent when the parent is on this side too.
+    private func listed(_ projectId: UUID) -> [SessionRuntime] {
+        model.sessions(inProject: projectId).filter { ($0.side == nil || $0.side == side) && !isUnderParent($0) }
+    }
+
+    private func isUnderParent(_ session: SessionRuntime) -> Bool { model.delegations.parent(of: session)?.agent == side }
+
+    /// Once all were accepted they show only while the person is in the family.
+    private func tasks(of session: SessionRuntime) -> [Delegation] {
+        let all = model.delegations.of(parent: session.id)
+        return model.delegations.root(selection) == session.id || all.contains { $0.state != .accepted } ? all : []
+    }
+
+    private func asks(_ session: SessionRuntime) -> Bool {
+        session.needsYou || model.delegations.of(parent: session.id).contains { $0.state == .asking }
+    }
+
+    private func taskRow(_ task: Delegation) -> some View {
+        let selected = task.child != nil && selection == task.child && mode == .single
+        return Button {
+            if let child = task.child, model.session(child) != nil {
+                selection = child
+                mode = .single
+            } else {
+                follow(task.id)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                DelegationGlyph(state: task.state)
+                Text(task.name)
+                    .font(.system(size: 13, weight: task.state == .asking ? .semibold : selected ? .medium : .regular))
+                    .foregroundStyle(task.state == .asking || selected ? Theme.primary : task.state == .accepted ? Theme.tertiary : Theme.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if task.state == .working, let at = task.startedAt {
+                    Text(RelativeTime.short(since: at, now: model.now)).font(.system(size: 11)).foregroundStyle(Theme.tertiary).fixedSize()
+                }
+            }
+            .padding(.leading, 47)
+            .padding(.trailing, 10)
+            .frame(height: 28)
+        }
+        .buttonStyle(RowButtonStyle(selected: selected))
+        .help("\(task.task)\n\(task.line(now: model.now))")
+        .contextMenu {
+            Button("Acompanhar") { follow(task.id) }
+            if let child = task.child, model.session(child) != nil {
+                Button("Fechar sessão") { model.closeSession(child) }
+            }
+        }
+        .accessibilityLabel("\(task.name), \(task.state.label)")
+    }
+
+    private var waitingElsewhere: Bool {
+        model.sessions(inWorkspace: workspaceId).contains { $0.side == side.other && $0.needsYou && !isUnderParent($0) }
+    }
+
     private func projectHeader(_ project: Project) -> some View {
-        let sessions = model.sessions(inProject: project.id)
+        let sessions = listed(project.id)
         let isCollapsed = collapsed.contains(project.id)
         return Button {
             if isCollapsed { collapsed.remove(project.id) } else { collapsed.insert(project.id) }
@@ -248,7 +468,7 @@ private struct Sidebar: View {
                     .foregroundStyle(Theme.primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if sessions.contains(where: \.needsYou) {
+                if sessions.contains(where: asks) {
                     Circle().fill(Theme.primary).frame(width: 6, height: 6)
                 }
                 Text("\(sessions.count)").font(.system(size: 11)).foregroundStyle(Theme.tertiary)
@@ -275,7 +495,7 @@ private struct Sidebar: View {
             // The name gets the whole first line; where it works, the context and the sleep go below.
             let branch = session.isTerminal || model.tabName(session) == session.label ? nil : session.label
             HStack(alignment: .top, spacing: 8) {
-                StatusGlyph(status: session.status, attention: session.attention, terminal: session.isTerminal)
+                StatusGlyph(status: session.status, attention: asks(session), terminal: session.isTerminal)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 2) {
                     // The title gets the whole width and two lines; everything else goes on the line below.
@@ -330,7 +550,7 @@ private struct Sidebar: View {
             } else if session.host.isRunning, !model.isOnScreen(session.id) {
                 Button(session.hasConversation ? "Hibernar agora" : "Congelar agora") { model.sleepNow(session.id) }
             }
-            Button("Nova sessão aqui") { select(model.newSession(besides: session)) }
+            Button("Nova sessão aqui") { select(model.newSession(side: side, projectId: session.projectId, besides: session)) }
             Button("Nova sessão neste projeto") { newSession(in: session.projectId) }
             if !session.isTerminal {
                 Button("Abrir terminal na pasta desta sessão") { newTerminal(in: session.projectId, folder: session.cwd) }
@@ -341,7 +561,7 @@ private struct Sidebar: View {
     }
 
     private func newSession(in projectId: UUID) {
-        select(model.newSession(projectId: projectId))
+        select(model.newSession(side: side, projectId: projectId))
     }
 
     private func select(_ runtime: SessionRuntime?) {
@@ -365,6 +585,39 @@ private struct Sidebar: View {
         panel.prompt = "Adicionar"
         guard panel.runModal() == .OK else { return }
         for url in panel.urls { model.addProject(path: url.path, to: workspaceId) }
+    }
+}
+
+/// Claude Code or Codex, with ⌘E. The dot says that the side out of sight has a session waiting.
+private struct SideSwitch: View {
+    let side: AgentSide
+    let waiting: Bool
+    let goTo: (AgentSide) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(AgentSide.allCases) { option in
+                let current = option == side
+                Button { if !current { goTo(option) } } label: {
+                    HStack(spacing: 6) {
+                        Text(option.name)
+                            .font(.system(size: 12, weight: current ? .medium : .regular))
+                            .foregroundStyle(current ? Theme.primary : Theme.secondary)
+                        if !current, waiting { Circle().fill(Theme.primary).frame(width: 6, height: 6) }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 24)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(current ? Theme.selected : .clear))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(current ? option.name : "Ir para o \(option.name) (⌘E)")
+                .accessibilityLabel(option.name + (!current && waiting ? ", esperando você" : ""))
+                .accessibilityAddTraits(current ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Theme.control))
     }
 }
 
@@ -410,9 +663,15 @@ private struct WorkspaceSwitcher: View {
 
 private struct DetailToolbar: View {
     let workspaceId: UUID
+    let side: AgentSide
+    let project: UUID?
     let selection: UUID?
     @Binding var mode: DetailMode
+    let pull: () -> Void
+    let delegate: () -> Void
+    let open: (UUID) -> Void
     @Environment(AppModel.self) private var model
+    @State private var width: CGFloat = 1000
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -422,13 +681,18 @@ private struct DetailToolbar: View {
                     Text(gridSummary).font(.system(size: 12)).foregroundStyle(Theme.tertiary)
                 } else if let session = model.session(selection) {
                     HStack(spacing: 6) {
-                        Text(model.project(session.projectId)?.project.name ?? "").foregroundStyle(Theme.tertiary)
+                        if let parent = model.delegations.parent(of: session) {
+                            Button { open(parent.id) } label: { Text("‹ \(model.displayLabel(parent))").contentShape(Rectangle()) }
+                                .buttonStyle(.plain).foregroundStyle(Theme.tertiary).help("Voltar para a sessão que delegou")
+                        } else {
+                            Text(model.project(session.projectId)?.project.name ?? "").foregroundStyle(Theme.tertiary)
+                        }
                         Text("/").foregroundStyle(Theme.faint)
                         // A Claude session's name is its title, right below; here goes where it works.
                         if session.isTerminal {
                             Text(model.displayLabel(session)).fontWeight(.semibold).foregroundStyle(Theme.primary)
                         } else {
-                            Text(session.label).foregroundStyle(Theme.support)
+                            Text(model.delegations.of(child: session.id)?.name ?? session.label).foregroundStyle(Theme.support)
                         }
                     }
                     .font(.system(size: 13))
@@ -439,18 +703,25 @@ private struct DetailToolbar: View {
                     UsageBadge(session: session)
                 }
                 Spacer(minLength: 8)
+                if mode == .single, project != nil {
+                    PanelButton(title: "Delegar", keys: "⌘ D", icon: "arrow.turn.down.right", width: width, action: delegate)
+                    PanelButton(title: "Puxar contexto", keys: "⌘ P", icon: "arrow.down.to.line", width: width, action: pull)
+                }
                 SegmentedSwitch(options: [("Uma", DetailMode.single), ("Grade", DetailMode.grid)], selection: $mode)
                 LimitButton()
                 NewTerminalMenu(workspaceId: workspaceId, selection: model.session(selection)) { id in
                     show(id)
                 }
-                NewSessionMenu(workspaceId: workspaceId, selection: model.session(selection)) { id in
+                NewSessionMenu(workspaceId: workspaceId, side: side, current: project, selection: model.session(selection)) { id in
                     show(id)
                 }
             }
             .padding(.leading, 24)
             .padding(.trailing, 16)
             .frame(height: 52)
+            .background(GeometryReader { space in
+                Color.clear.onAppear { width = space.size.width }.onChange(of: space.size.width) { _, now in width = now }
+            })
             if mode == .single, let session = model.session(selection), !session.isTerminal {
                 SessionHeading(session: session)
             }
@@ -469,13 +740,43 @@ private struct DetailToolbar: View {
     }
 }
 
-private struct StatusPill: View {
-    let session: SessionRuntime
+/// A toolbar button with its name and keys, which go away as the window gets narrow.
+private struct PanelButton: View {
+    let title: String
+    let keys: String
+    let icon: String
+    let width: CGFloat
+    let action: () -> Void
 
     var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: icon).font(.system(size: 12, weight: .medium))
+                if width >= 800 { Text(title) }
+                if width >= 920 { Text(keys).foregroundStyle(Theme.tertiary) }
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(Theme.support)
+            .padding(.horizontal, 7)
+            .frame(height: 26)
+        }
+        .buttonStyle(RowButtonStyle())
+        .fixedSize()
+        .help("\(title) (\(keys))")
+        .accessibilityLabel(title)
+    }
+}
+
+private struct StatusPill: View {
+    let session: SessionRuntime
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let task = model.delegations.of(child: session.id)
         HStack(spacing: 6) {
-            StatusGlyph(status: session.status, attention: session.attention, size: 8)
-            Text(pillText)
+            if let task { DelegationGlyph(state: task.state, size: 8) }
+            else { StatusGlyph(status: session.status, attention: session.attention, size: 8) }
+            Text(task?.state.label ?? pillText)
         }
         .font(.system(size: 11))
         .foregroundStyle(session.needsYou ? Theme.primary : Theme.secondary)
@@ -525,7 +826,7 @@ struct UsageBadge: View {
         }
         .font(.system(size: 11).monospacedDigit())
         .foregroundStyle(Theme.tertiary)
-        .help("Memória e CPU do Claude e dos servidores MCP desta sessão")
+        .help("Memória e CPU do agente e dos servidores MCP desta sessão")
     }
 }
 
@@ -567,27 +868,30 @@ private struct NewTerminalMenu: View {
 }
 
 /// Where the shown session works, like ⌘T; the long click also offers the project folder, a new
-/// worktree and the other projects.
+/// worktree (Claude only) and the other projects.
 private struct NewSessionMenu: View {
     let workspaceId: UUID
+    let side: AgentSide
+    let current: UUID?
     let selection: SessionRuntime?
     let opened: (UUID) -> Void
     @Environment(AppModel.self) private var model
 
     var body: some View {
         let projects = model.workspace(workspaceId)?.projects ?? []
-        let current = selection?.projectId ?? projects.first?.id
         Menu {
             if let selection {
-                Button("Nova sessão aqui (\(selection.label))") { open(model.newSession(besides: selection)) }
+                Button("Nova sessão aqui (\(selection.label))") { open(model.newSession(side: side, projectId: selection.projectId, besides: selection)) }
             }
             if let current {
-                Button("Nova sessão na pasta do projeto") { open(model.newSession(projectId: current, mode: .folder)) }
-                Button("Nova sessão em worktree novo") { open(model.newSession(projectId: current, mode: .worktree)) }
+                Button("Nova sessão na pasta do projeto") { open(model.newSession(side: side, projectId: current, mode: .folder)) }
+                if side == .claude {
+                    Button("Nova sessão em worktree novo") { open(model.newSession(projectId: current, mode: .worktree)) }
+                }
                 Divider()
             }
             ForEach(projects) { project in
-                Button("Nova sessão em \(project.name)") { open(model.newSession(projectId: project.id)) }
+                Button("Nova sessão em \(project.name)") { open(model.newSession(side: side, projectId: project.id)) }
             }
         } label: {
             Image(systemName: "plus")
@@ -596,8 +900,7 @@ private struct NewSessionMenu: View {
                 .frame(width: 28, height: 26)
                 .contentShape(Rectangle())
         } primaryAction: {
-            if let selection { open(model.newSession(besides: selection)) }
-            else if let current { open(model.newSession(projectId: current)) }
+            if let current { open(model.newSession(side: side, projectId: current, besides: selection)) }
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
@@ -755,48 +1058,73 @@ struct RenameSessionForm: View {
 private struct SingleSession: View {
     let session: SessionRuntime?
     let workspaceId: UUID
+    let side: AgentSide
+    let project: Project?
+    let newSession: () -> Void
+    let pull: () -> Void
+    let follow: (UUID?) -> Void
     @Environment(AppModel.self) private var model
 
     var body: some View {
         if let session {
-            ZStack(alignment: .bottom) {
-                TerminalContainer(host: session.host)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 14)
-                if session.status == .ended {
-                    HStack(spacing: 12) {
-                        Text(session.isTerminal ? "O terminal foi encerrado." : "A sessão terminou.")
-                            .font(.system(size: 12)).foregroundStyle(Theme.secondary)
-                        Button("Abrir de novo") { model.restart(session.id) }
-                        if !session.isTerminal { Button("Abrir shell aqui") { model.openShell(session.id) } }
-                        Button("Fechar") { model.closeSession(session.id) }
-                    }
-                    .controlSize(.small)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Theme.surface))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.border))
-                    .padding(20)
+            let tasks = model.delegations.of(parent: session.id)
+            VStack(spacing: 0) {
+                terminal(session)
+                if tasks.contains(where: { $0.state != .accepted }) {
+                    DelegatedStrip(mine: tasks, follow: follow).padding(.horizontal, 20).padding(.bottom, 14)
                 }
             }
         } else {
-            EmptyWorkspace(workspaceId: workspaceId)
+            EmptySide(side: side, project: project, newSession: newSession, pull: pull)
+        }
+    }
+
+    private func terminal(_ session: SessionRuntime) -> some View {
+        ZStack(alignment: .bottom) {
+            TerminalContainer(host: session.host)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+            if session.status == .ended {
+                HStack(spacing: 12) {
+                    Text(session.isTerminal ? "O terminal foi encerrado." : "A sessão terminou.")
+                        .font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                    Button("Abrir de novo") { model.restart(session.id) }
+                    if !session.isTerminal { Button("Abrir shell aqui") { model.openShell(session.id) } }
+                    Button("Fechar") { model.closeSession(session.id) }
+                }
+                .controlSize(.small)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Theme.surface))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.border))
+                .padding(20)
+            }
         }
     }
 }
 
-private struct EmptyWorkspace: View {
-    let workspaceId: UUID
-    @Environment(AppModel.self) private var model
+private struct EmptySide: View {
+    let side: AgentSide
+    let project: Project?
+    let newSession: () -> Void
+    let pull: () -> Void
 
     var body: some View {
-        let projects = model.workspace(workspaceId)?.projects ?? []
         VStack(spacing: 8) {
-            Text(projects.isEmpty ? "Nenhum projeto neste workspace" : "Nenhuma sessão aberta")
-                .font(.system(size: 15, weight: .semibold))
-            Text(projects.isEmpty ? "Adicione uma pasta pela barra lateral." : "Abra uma sessão pelo botão + ou pelo menu de um projeto.")
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.secondary)
+            if let project {
+                Text("Nenhuma sessão do \(side.name) em \(project.name)")
+                    .font(.system(size: 15, weight: .semibold))
+                Text("Comece do zero ou leve o que já foi feito no \(side.other.name).")
+                    .font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                HStack(spacing: 8) {
+                    QuietButton(title: "Nova sessão", keys: "⌘ T", action: newSession)
+                    PrimaryButton(title: "Continuar com contexto", keys: "⌘ P", action: pull)
+                }
+                .padding(.top, 8)
+            } else {
+                Text("Nenhum projeto neste workspace").font(.system(size: 15, weight: .semibold))
+                Text("Adicione uma pasta pela barra lateral.").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

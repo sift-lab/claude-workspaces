@@ -37,6 +37,14 @@ import Testing
         #expect(back == saved)
     }
 
+    /// With no accounts set the sessions run in Claude Code's default login, and so do their conversations.
+    @Test func conversationRootsWithoutAccounts() {
+        var config = AppConfig()
+        #expect(config.conversationRoots.map(\.path) == [ClaudeAccount(name: "x").conversationsPath])
+        config.accounts = [ClaudeAccount(name: "a", configDir: "/tmp/conta-a"), ClaudeAccount(name: "b", configDir: "/tmp/conta-b")]
+        #expect(config.conversationRoots.map(\.path) == config.accounts.map(\.conversationsPath))
+    }
+
     @Test func conversationsPathFollowsLinks() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("accounts-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
