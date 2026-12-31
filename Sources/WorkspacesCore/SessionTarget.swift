@@ -15,6 +15,9 @@ public enum SessionTarget: String, Codable, CaseIterable, Identifiable, Sendable
         }
     }
 
+    /// The side of the window its tab is listed in.
+    public var side: AgentSide { tool == .astra ? .codex : .claude }
+
     public var isRemote: Bool { self == .claudeRemote || self == .astraRemote }
 
     /// Claude on this Mac is the app's own session (hooks, MCP, tokens, resume); the other three are

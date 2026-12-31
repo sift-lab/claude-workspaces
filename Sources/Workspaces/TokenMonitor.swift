@@ -324,13 +324,15 @@ final class TokenMonitor {
 
     /// Exact from the status line when it is newer than the transcript.
     func context(_ runtime: SessionRuntime) -> Int? {
+        if runtime.isCodex { return runtime.codexContext?.tokens }
         let fromLedger = tokens(runtime)
         if let id = runtime.claudeSessionId, let e = exact[id], e.at >= (fromLedger?.lastCall ?? .distantPast) { return e.tokens }
         return fromLedger.map(\.context)
     }
 
     func contextLimit(_ runtime: SessionRuntime) -> Int {
-        runtime.claudeSessionId.flatMap { exact[$0]?.size } ?? Self.contextDefault
+        if let limit = runtime.codexContext?.limit, limit > 0 { return limit }
+        return runtime.claudeSessionId.flatMap { exact[$0]?.size } ?? Self.contextDefault
     }
 
     /// Context grew more than 50 mil in the last ten minutes.

@@ -119,7 +119,7 @@ private struct NewSessionItems: View {
     let model: AppModel
 
     var body: some View {
-        Button("Nova sessão do Claude") { model.frontWindowActions?.newSession() }
+        Button("Nova sessão") { model.frontWindowActions?.newSession() }
             .keyboardShortcut("t", modifiers: .command)
         Button("Nova sessão na pasta do projeto") { model.frontWindowActions?.newSessionInProjectFolder() }
             .keyboardShortcut("t", modifiers: [.command, .option])
@@ -135,6 +135,16 @@ private struct WorkspaceMenuItems: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        Button("Alternar entre Claude Code e Codex") { model.frontWindowActions?.toggleSide() }
+            .keyboardShortcut("e", modifiers: .command)
+        Divider()
+        Button("Puxar contexto…") { model.frontWindowActions?.pullContext() }
+            .keyboardShortcut("p", modifiers: .command)
+        Button("Delegar…") { model.frontWindowActions?.delegate() }
+            .keyboardShortcut("d", modifiers: .command)
+        Button("Acompanhar delegadas") { model.frontWindowActions?.follow() }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+        Divider()
         ForEach(Array(model.config.workspaces.prefix(9).enumerated()), id: \.element.id) { index, workspace in
             Button(workspace.name) { openWindow(id: "workspace", value: workspace.id) }
                 .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .control)

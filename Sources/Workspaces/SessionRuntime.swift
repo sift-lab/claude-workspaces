@@ -8,8 +8,10 @@ final class SessionRuntime: Identifiable {
     let id: UUID
     let workspaceId: UUID
     let projectId: UUID
-    /// A plain shell opened by the person, not a Claude session.
+    /// A plain shell opened by the person, not an agent's session.
     let isTerminal: Bool
+    /// The agent of the app's own sessions; meaningless in a terminal.
+    let agent: AgentSide
     /// For a terminal that runs a CLI (Astra, or a CLI on the rented Mac); nil for a plain shell.
     let target: SessionTarget?
     var label: String
@@ -41,6 +43,8 @@ final class SessionRuntime: Identifiable {
     @ObservationIgnored var lastSeen = Date()
     /// Increases on every launch; hooks from an older process carry an older number.
     @ObservationIgnored var launch = 0
+    /// A hook of this launch arrived: the agent is up, not just its process.
+    @ObservationIgnored var heardFrom = false
     /// The account the running Claude was started in; nil before the first launch.
     @ObservationIgnored var account: String?
     /// Which conversation Claude is in, and which one `claude --resume` opens; fed by every hook.
@@ -49,6 +53,8 @@ final class SessionRuntime: Identifiable {
     /// True once the conversation has a message; before that Claude has nothing to resume.
     var hasConversation: Bool { conversation.resumable != nil }
     var worktree: String?
+    /// The folder was made by the app for a delegated task, so Codex does not ask whether to trust it.
+    @ObservationIgnored var trustsFolder = false
     var cwd: String?
     var snapshot: [String] = []
     /// Frozen or hibernated while nobody looks at it; opening it wakes it.
@@ -61,19 +67,27 @@ final class SessionRuntime: Identifiable {
     var freedByHibernation: UInt64 = 0
     /// The conversation's .jsonl, from the hooks.
     @ObservationIgnored var transcriptPath: String?
+    /// How full a Codex conversation is, read from its file; Claude's comes from the status line.
+    var codexContext: CodexContext?
 
     @ObservationIgnored let host = TerminalHost()
 
     init(id: UUID, workspaceId: UUID, projectId: UUID, label: String, worktree: String?, isTerminal: Bool = false,
-         target: SessionTarget? = nil) {
+         agent: AgentSide = .claude, target: SessionTarget? = nil) {
         self.id = id
         self.workspaceId = workspaceId
         self.projectId = projectId
         self.isTerminal = isTerminal
+        self.agent = agent
         self.target = target
         self.label = label
         self.worktree = worktree
     }
+
+    /// Claude or Codex; nil for a plain terminal, which is listed on both sides.
+    var side: AgentSide? { isTerminal ? target?.side : agent }
+    var isCodex: Bool { !isTerminal && agent == .codex }
+    var sideEntry: SideMemory.Entry { SideMemory.Entry(id: id, project: projectId, side: side, needsYou: needsYou) }
 
     var needsYou: Bool { status == .waiting || attention }
 

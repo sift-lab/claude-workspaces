@@ -55,7 +55,7 @@ struct StatusGlyph: View {
     }
 }
 
-private struct WorkingArc: View {
+struct WorkingArc: View {
     @State private var spinning = false
 
     var body: some View {
@@ -71,7 +71,7 @@ private struct WorkingArc: View {
     }
 }
 
-private struct CheckShape: Shape {
+struct CheckShape: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
         p.move(to: CGPoint(x: rect.minX + rect.width * 0.2, y: rect.minY + rect.height * 0.52))

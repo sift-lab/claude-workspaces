@@ -64,8 +64,12 @@ final class SessionTitler {
         runtime.titlePending = runtime.title?.full ?? ""
         let request = runtime.titleRequest
         let id = runtime.id
+        let codex = runtime.isCodex
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let prompts = FileManager.default.contents(atPath: path).map { TranscriptPrompts.read($0) } ?? []
+            let prompts = codex
+                ? ConversationReader.read(ConversationFile(side: .codex, id: "", path: path, cwd: nil, title: "", modified: .distantPast)).turns
+                    .filter { $0.role == .person }.map(\.text)
+                : FileManager.default.contents(atPath: path).map { TranscriptPrompts.read($0) } ?? []
             DispatchQueue.main.async {
                 guard let self, let runtime = self.model.session(id), runtime.titleRequest == request else { return }
                 runtime.titlePending = nil

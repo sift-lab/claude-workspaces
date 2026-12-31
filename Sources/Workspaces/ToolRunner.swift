@@ -15,6 +15,9 @@ struct ToolRunner {
         case "send_message": return sendMessage(to: args["session"]?.stringValue, text: args["text"]?.stringValue)
         case "notify": return notify(args["text"]?.stringValue)
         case "close_session": return closeSession(args)
+        case "delegate": return delegate(args)
+        case "delegations": return delegations()
+        case "reply_delegation": return replyDelegation(args)
         default: return ToolResult(text: "Ferramenta desconhecida: \(name)", isError: true)
         }
     }
@@ -35,7 +38,8 @@ struct ToolRunner {
                 for s in sessions {
                     var line = "    - \(s.label) | \(s.status.rawValue) | id \(s.shortId)"
                     if let title = s.title { line += " | \(title.full)" }
-                    if s.isTerminal { line += " | terminal (shell, not Claude)" }
+                    if s.isTerminal { line += " | terminal (shell, not an agent)" }
+                    if s.isCodex { line += " | Codex" }
                     if let activity = s.activity, s.status == .working { line += " | \(activity)" }
                     if let message = s.message, s.status == .waiting { line += " | \(message)" }
                     if s.sleep != .awake { line += " | \(s.sleep.rawValue), wakes when opened or messaged" }
@@ -104,7 +108,7 @@ struct ToolRunner {
             return ToolResult(text: "Sessão não encontrada.", isError: true)
         }
         guard target.id != caller?.id else { return ToolResult(text: "Esta é a própria sessão.", isError: true) }
-        guard !target.isTerminal else { return ToolResult(text: "\(target.label) é um terminal, não uma sessão do Claude.", isError: true) }
+        guard !target.isTerminal else { return ToolResult(text: "\(target.label) é um terminal, não uma sessão de agente.", isError: true) }
         let from = caller.map { "[recado de \($0.label)] " } ?? ""
         guard model.deliver(from + text, to: target) else {
             return ToolResult(text: "\(target.label) está encerrada; o recado não foi entregue.", isError: true)
@@ -113,6 +117,65 @@ struct ToolRunner {
         target.lastChange = Date()
         model.updateBadge()
         return ToolResult(text: "Message typed into \(target.label)'s prompt; the person decides when to send it.")
+    }
+
+    // MARK: Delegation
+
+    private func delegate(_ args: JSONValue) -> ToolResult {
+        guard let caller else { return noCaller }
+        guard model.delegations.of(child: caller.id) == nil else {
+            return ToolResult(text: "Esta sessão já é uma tarefa delegada e não delega outra.", isError: true)
+        }
+        guard case .array(let list)? = args["tasks"] else { return ToolResult(text: "Informe as tarefas.", isError: true) }
+        let tasks = list.compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !tasks.isEmpty, tasks.count <= 12 else { return ToolResult(text: "Informe de 1 a 12 tarefas.", isError: true) }
+        let side = args["agent"]?.stringValue.map { AgentSide(rawValue: $0) } ?? caller.agent.other
+        let context = args["context"]?.stringValue.map { Delegation.Context(rawValue: $0) } ?? Delegation.Context.none
+        guard let side, let context else { return ToolResult(text: "agent ou context com valor desconhecido.", isError: true) }
+        let done = args["done_when"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? Delegation.defaultDoneWhen
+        let made = tasks.map { Delegation(parent: caller.id, side: side, task: $0, doneWhen: done, context: context) }
+        if let form = context.form {
+            // The summary takes a while: the answer does not wait for it. Without it the tasks still go, on their own text.
+            let source = ContextSource(model: model)
+            source.whenRead(caller) {
+                source.package(form, for: side) { package in
+                    // The answer is all that holds the source here; without it the tasks would never be queued.
+                    defer { withExtendedLifetime(source) {} }
+                    model.delegations.delegate(made.map { task in
+                        var task = task
+                        task.contextFile = package?.context
+                        if package == nil { task.context = .none }
+                        return task
+                    }, from: caller)
+                }
+            }
+        } else {
+            model.delegations.delegate(made, from: caller)
+        }
+        let lines = made.map { task -> String in
+            let file = ClaudeLaunch.shellQuote(DelegationCenter.resultFile(task.id).path)
+            return "- \(task.name) (id \(task.id.uuidString.prefix(8).lowercased())). To wait for it, run in the background: until [ -f \(file) ]; do sleep 3; done; cat \(file)"
+        }
+        return ToolResult(text: "Delegated to \(side.name), two at a time. Results wait for the person to accept them in the app (⇧⌘D).\n" + lines.joined(separator: "\n"))
+    }
+
+    private func delegations() -> ToolResult {
+        guard let caller else { return noCaller }
+        let mine = model.delegations.of(parent: caller.id)
+        return ToolResult(text: mine.isEmpty ? "Nenhuma tarefa delegada por esta sessão." : mine.map(DelegationMessage.status).joined(separator: "\n"))
+    }
+
+    private func replyDelegation(_ args: JSONValue) -> ToolResult {
+        guard let caller else { return noCaller }
+        let reference = args["delegation"]?.stringValue?.lowercased() ?? ""
+        let mine = model.delegations.of(parent: caller.id).filter { reference.count >= 4 && $0.id.uuidString.lowercased().hasPrefix(reference) }
+        guard mine.count == 1 else { return ToolResult(text: "Tarefa não encontrada. Use o id de delegations.", isError: true) }
+        guard !mine[0].needsPermission else { return ToolResult(text: "A tarefa pede permissão: só a pessoa responde, na tela da sessão.", isError: true) }
+        guard model.delegations.reply(mine[0].id, args["text"]?.stringValue ?? "") else {
+            return ToolResult(text: "Não foi entregue: texto vazio, ou a tarefa já foi aceita.", isError: true)
+        }
+        if mine[0].state == .working { return ToolResult(text: "Kept. It is delivered when the current turn ends.") }
+        return ToolResult(text: "Sent. It goes ahead of the tasks not started yet.")
     }
 
     private func notify(_ text: String?) -> ToolResult {

@@ -35,9 +35,11 @@ final class AppModel {
     /// Nil until the login shell's environment is known (read once at launch).
     @ObservationIgnored private var loginEnvironment: [String: String]?
     @ObservationIgnored private var mcpSettled = false
-    @ObservationIgnored private var pendingStarts: [() -> Void] = []
+    @ObservationIgnored private var pendingStarts: [(session: UUID, start: () -> Void)] = []
     /// Text for a hibernated session, typed once it is back at its prompt.
     @ObservationIgnored private var pendingPaste: [UUID: String] = [:]
+    /// What `send` took and has not submitted yet: typed is not delivered until Return reaches a live process.
+    @ObservationIgnored private var sending: [UUID: [(id: UUID, text: String)]] = [:]
     /// Session each open window shows in "Uma" mode; those never sleep.
     @ObservationIgnored private var visibleByWindow: [UUID: UUID] = [:]
     @ObservationIgnored private var gridViewers = 0
@@ -54,6 +56,8 @@ final class AppModel {
     @ObservationIgnored private(set) var titler: SessionTitler!
     /// Moves the sessions to another Claude Code account. Set at the end of init.
     @ObservationIgnored private(set) var accounts: AccountSwitcher!
+    /// The tasks sessions handed to other sessions. Set at the end of init.
+    @ObservationIgnored private(set) var delegations: DelegationCenter!
     /// The plugin with `/workspaces:titulo` was written and goes to every session.
     @ObservationIgnored private var pluginReady = false
     /// "Procurar atualizações…" and the silent checks. Started once the app finished launching.
@@ -104,16 +108,20 @@ final class AppModel {
         Notifier.shared.setUp { [weak self] sessionId in self?.focus(sessionId: sessionId) }
         titler = SessionTitler(model: self)
         accounts = AccountSwitcher(model: self)
+        delegations = DelegationCenter(model: self)
         updater = Updater(model: self)
         pendingReopen = Self.takeReopenList()
         tokens.useAccount(activeAccount.name)
         tokens.start(model: self)
-        Orphans.reap(settingsPath: AppPaths.claudeSettingsFile.path)
+        Orphans.reap(settingsPath: AppPaths.claudeSettingsFile.path,
+                     owner: CodexLaunch.ownerMark(AppPaths.supportDirectory.path))
         ScreenshotMode.start(model: self)
         TokenShots.start(model: self)
     }
 
     func shutdown() {
+        delegations.shutdown()
+        for id in Array(sending.keys) { giveBack(id) }
         flushSave()
         for session in sessions { session.host.terminate() }
         server?.stop()
@@ -124,7 +132,7 @@ final class AppModel {
         guard loginEnvironment != nil, mcpSettled else { return }
         let starts = pendingStarts
         pendingStarts = []
-        for start in starts { start() }
+        for start in starts { start.start() }
     }
 
     // MARK: Lookup
@@ -339,6 +347,7 @@ final class AppModel {
                 for _ in 0..<max(0, project.sessionsOnOpen) { _ = newSession(projectId: project.id) }
             }
         }
+        delegations.pump()
     }
 
     // MARK: Sessions
@@ -375,6 +384,43 @@ final class AppModel {
         return launch(saved: saved, project: project, workspaceId: workspace.id)
     }
 
+    /// ⌘T and the "+" buttons: a session of `side`, where `other` works when there is one. Codex opens
+    /// in that folder, or in the project's; only Claude makes a worktree of its own.
+    @discardableResult
+    func newSession(side: AgentSide, projectId: UUID, besides other: SessionRuntime? = nil, mode: NewSessionMode? = nil) -> SessionRuntime? {
+        let other = other.flatMap { $0.projectId == projectId ? $0 : nil }
+        switch side {
+        case .claude:
+            if let other { return newSession(besides: other) }
+            return newSession(projectId: projectId, mode: mode)
+        case .codex:
+            let made = other?.worktree.flatMap { name in
+                project(projectId).map { URL(fileURLWithPath: $0.project.path).appendingPathComponent(".claude/worktrees/\(name)").path }
+            }
+            return newCodexSession(projectId: projectId, folder: other?.cwd ?? made)
+        }
+    }
+
+    /// A Codex session of the app's own: hooks, tools, title, resume. Opens in `folder` or in the project's.
+    @discardableResult
+    func newCodexSession(projectId: UUID, folder: String? = nil) -> SessionRuntime? {
+        guard let (workspace, project) = project(projectId) else { return nil }
+        let folder = folder.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? project.path
+        let saved = SavedSession(id: UUID(), label: Git.branch(at: folder) ?? URL(fileURLWithPath: folder).lastPathComponent,
+                                 cwd: folder, agent: .codex)
+        updateProject(projectId) { $0.savedSessions.append(saved) }
+        return launch(saved: saved, project: project, workspaceId: workspace.id)
+    }
+
+    /// The session of a delegated task, in the copy of the code made for it. Its title is the task and stays.
+    func newDelegatedSession(id: UUID, side: AgentSide, projectId: UUID, folder: String, worktree: String, title: SessionTitle, prompt: String) {
+        guard let (workspace, project) = project(projectId) else { return }
+        let saved = SavedSession(id: id, label: Git.branch(at: folder) ?? worktree, worktree: side == .claude ? worktree : nil,
+                                 cwd: folder, agent: side, title: title)
+        updateProject(projectId) { $0.savedSessions.append(saved) }
+        launch(saved: saved, project: project, workspaceId: workspace.id, prompt: prompt)
+    }
+
     /// A plain login shell in the project, or in `folder` (a session's worktree), listed with the sessions.
     @discardableResult
     func newTerminal(projectId: UUID, folder: String? = nil) -> SessionRuntime? {
@@ -386,10 +432,11 @@ final class AppModel {
         return launch(saved: saved, project: project, workspaceId: workspace.id)
     }
 
-    /// A tab that runs Astra, or either CLI on the rented Mac, from the ⇧⌘T picker. These are terminals:
-    /// no hooks, no MCP, no tokens. Claude on this Mac is `newSession`, the app's own session.
+    /// What the ⇧⌘T picker opens. On the rented Mac both CLIs are terminals: no hooks, no MCP, no tokens.
+    /// Astra on this Mac is the app's own session, and so is Claude (`newSession`).
     @discardableResult
     func newTargetSession(projectId: UUID, target: SessionTarget, folder: String? = nil) -> SessionRuntime? {
+        if target == .astraLocal { return newCodexSession(projectId: projectId, folder: folder) }
         guard !target.isNativeSession, let (workspace, project) = project(projectId) else { return nil }
         let folder = folder.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? project.path
         let place = Git.branch(at: folder) ?? URL(fileURLWithPath: folder).lastPathComponent
@@ -402,11 +449,12 @@ final class AppModel {
     private func launch(saved: SavedSession, project: Project, workspaceId: UUID, prompt: String? = nil) -> SessionRuntime {
         let runtime = SessionRuntime(id: saved.id, workspaceId: workspaceId, projectId: project.id,
                                      label: saved.label, worktree: saved.worktree, isTerminal: saved.terminal,
-                                     target: saved.terminal ? saved.target : nil)
+                                     agent: saved.agent, target: saved.terminal ? saved.target : nil)
         runtime.conversation = ConversationTracker(saved: saved.claudeSessionId)
         runtime.cwd = saved.cwd
         runtime.title = saved.title
         runtime.titleHistory = saved.titleHistory
+        runtime.trustsFolder = delegations.of(child: saved.id) != nil
         sessions.append(runtime)
         start(runtime, project: project, prompt: prompt)
         return runtime
@@ -415,16 +463,22 @@ final class AppModel {
     private func start(_ runtime: SessionRuntime, project: Project, prompt: String?) {
         guard let loginEnvironment, mcpSettled else {
             runtime.status = .working
-            pendingStarts.append { [weak self, weak runtime] in
+            // Once: a second start would count a launch no process has, and all its hooks would be dropped.
+            guard !pendingStarts.contains(where: { $0.session == runtime.id }) else { return }
+            pendingStarts.append((runtime.id, { [weak self, weak runtime] in
                 guard let self, let runtime, self.session(runtime.id) != nil else { return }
                 self.start(runtime, project: project, prompt: prompt)
-            }
+            }))
             return
         }
         if runtime.isTerminal {
             let folder = runtime.cwd.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? project.path
             let script = runtime.target?.script(folder: folder, project: project.path, remoteHost: config.remoteHost)
             startShell(runtime, in: folder, environment: loginEnvironment, script: script)
+            return
+        }
+        if runtime.isCodex {
+            startCodex(runtime, project: project, prompt: prompt, environment: loginEnvironment)
             return
         }
         let resumeId = runtime.conversation.resumable
@@ -449,12 +503,30 @@ final class AppModel {
             extraArguments: project.claudeArguments,
             pluginDir: pluginReady ? AppPaths.pluginDirectory.path : nil
         )
-        runtime.status = resuming ? .idle : .working
+        launching(runtime, status: resuming ? .idle : .working)
+        // The account's config folder holds its login; WORKSPACES_CONTA says which account the session's
+        // usage belongs to, for scripts that read it (the obra's despachante).
+        let account = activeAccount
+        var env = account.environment(loginEnvironment)
+        runtime.account = account.name
+        env.merge(callerEnvironment(runtime)) { $1 }
+        // Straight to Claude when the command is plain words; the login shell only when it is not.
+        if let argv = ClaudeLaunch.argv(options), let executable = ShellSupport.resolve(argv[0], path: env["PATH"]) {
+            runtime.host.start(executable: executable, arguments: Array(argv.dropFirst()), environment: env, directory: folder)
+        } else {
+            runtime.host.start(script: ClaudeLaunch.shellScript(options), environment: env)
+        }
+    }
+
+    /// What every launch of an agent sets on the session before its process exists.
+    private func launching(_ runtime: SessionRuntime, status: SessionStatus) {
+        runtime.status = status
         runtime.sleep = .awake
         runtime.shellOnly = false
         runtime.lastChange = Date()
         runtime.lastSeen = Date()
         runtime.launch += 1
+        runtime.heardFrom = false
         runtime.host.onTerminated = { [weak self, weak runtime] in
             guard let runtime else { return }
             // Hibernating ends the process on purpose; the session is not over.
@@ -462,20 +534,56 @@ final class AppModel {
             runtime.status = .ended
             runtime.lastChange = Date()
             self?.updateBadge()
+            self?.delegations.ended(runtime.id)
+            self?.giveBack(runtime.id)
         }
-        // The account's config folder holds its login; WORKSPACES_CONTA says which account the session's
-        // usage belongs to, for scripts that read it (the obra's despachante).
-        let account = activeAccount
-        var env = account.environment(loginEnvironment)
-        runtime.account = account.name
-        env[ClaudeLaunch.sessionEnvKey] = runtime.id.uuidString
-        env[ClaudeLaunch.launchEnvKey] = String(runtime.launch)
+    }
+
+    /// Tells the hooks and the tools which session, and which launch of it, is calling.
+    private func callerEnvironment(_ runtime: SessionRuntime) -> [String: String] {
+        var env = [ClaudeLaunch.sessionEnvKey: runtime.id.uuidString, ClaudeLaunch.launchEnvKey: String(runtime.launch)]
         if let home = ProcessInfo.processInfo.environment["WORKSPACES_HOME"] { env["WORKSPACES_HOME"] = home }
-        // Straight to Claude when the command is plain words; the login shell only when it is not.
-        if let argv = ClaudeLaunch.argv(options), let executable = ShellSupport.resolve(argv[0], path: env["PATH"]) {
+        return env
+    }
+
+    private func startCodex(_ runtime: SessionRuntime, project: Project, prompt: String?, environment: [String: String]) {
+        let folder = runtime.cwd.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? project.path
+        // Codex announces the session only with its first turn: until then it is at rest, at its prompt.
+        launching(runtime, status: prompt == nil ? .idle : .working)
+        let caller = callerEnvironment(runtime)
+        let options = CodexLaunch.Options(
+            hookCommand: hookCommand, helperPath: helperPath,
+            mcpEnvironment: caller.merging([CodexLaunch.ownerKey: AppPaths.supportDirectory.path]) { $1 },
+            resumeId: runtime.conversation.resumable, model: SessionTarget.astraModel, prompt: prompt,
+            trustedFolder: runtime.trustsFolder ? folder : nil)
+        let env = environment.merging(caller) { $1 }
+        let argv = [options.codexCommand] + CodexLaunch.arguments(options)
+        // The prompt the last process left on screen would pass for this one's (`pasteWhenReady`).
+        runtime.host.clearScreen()
+        if let executable = ShellSupport.resolve(options.codexCommand, path: env["PATH"]) {
             runtime.host.start(executable: executable, arguments: Array(argv.dropFirst()), environment: env, directory: folder)
         } else {
-            runtime.host.start(script: ClaudeLaunch.shellScript(options), environment: env)
+            // Not on the PATH that was read at launch: the login shell looks again, and says so on screen when it fails.
+            let line = "cd \(ClaudeLaunch.shellQuote(folder)) && exec " + argv.map(ClaudeLaunch.shellQuote).joined(separator: " ")
+            runtime.host.start(script: line, environment: env)
+        }
+        // No hook tells that a resumed Codex is at its prompt, so what waits to be typed watches the screen.
+        if pendingPaste[runtime.id] != nil { pasteWhenReady(runtime, launch: runtime.launch) }
+    }
+
+    /// Types the waiting text once Codex shows its prompt ("›"), for up to 30 s.
+    private func pasteWhenReady(_ runtime: SessionRuntime, launch: Int) {
+        let id = runtime.id
+        Task { @MainActor [weak self] in
+            for _ in 0..<60 {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, let runtime = self.session(id), runtime.launch == launch, runtime.host.isRunning else { return }
+                guard runtime.host.snapshot(lines: 12).contains(where: CodexLaunch.isPrompt) else { continue }
+                try? await Task.sleep(for: .milliseconds(400))
+                guard runtime.launch == launch, runtime.host.isRunning else { return }
+                if let text = self.pendingPaste.removeValue(forKey: id) { runtime.host.paste(text) }
+                return
+            }
         }
     }
 
@@ -743,9 +851,11 @@ final class AppModel {
         runtime.sleep = .awake
         runtime.host.terminate()
         pendingPaste[id] = nil
+        sending[id] = nil
         try? FileManager.default.removeItem(at: AppPaths.supportDirectory.appendingPathComponent("sessions/\(id.uuidString).json"))
         sessions.removeAll { $0.id == id }
         updateProject(runtime.projectId) { $0.savedSessions.removeAll { $0.id == id } }
+        delegations.closed(id)
         updateBadge()
     }
 
@@ -848,12 +958,60 @@ final class AppModel {
         return true
     }
 
+    /// Types a message and presses Return: an answer the person already gave in the app. Wakes or reopens the session first.
+    func send(_ text: String, to runtime: SessionRuntime) {
+        let id = runtime.id
+        let message = UUID()
+        sending[id, default: []].append((message, text))
+        // A process that has not said anything yet is still starting, and would lose what is typed.
+        let resting = runtime.sleep == .hibernated || !runtime.host.isRunning || !runtime.heardFrom
+        if runtime.sleep != .hibernated, resting {
+            pendingPaste[id] = [pendingPaste[id], text].compactMap { $0 }.joined(separator: "\n\n")
+            if !runtime.host.isRunning { restart(id) } else if runtime.isCodex { pasteWhenReady(runtime, launch: runtime.launch) }
+        } else {
+            deliver(text, to: runtime)
+        }
+        Task { @MainActor [weak self] in
+            // Up to 40 s for a session on its way back; then the text it was given has 1,5 s to be typed.
+            for _ in 0..<80 where self?.hasPendingPaste(id) == true { try? await Task.sleep(for: .milliseconds(500)) }
+            guard let self, let launch = self.session(id)?.launch, !self.hasPendingPaste(id) else { self?.giveBack(id); return }
+            try? await Task.sleep(for: .milliseconds(resting ? 2500 : 500))
+            // Not there any more: the session ended meanwhile, and the message went back to its task.
+            guard self.sending[id]?.contains(where: { $0.id == message }) == true else { return }
+            guard let runtime = self.session(id), runtime.launch == launch, runtime.host.isRunning else { return self.giveBack(id) }
+            self.sending[id]?.removeAll { $0.id == message }
+            // Return on a permission request would answer it.
+            guard self.delegations.of(child: id)?.needsPermission != true else { return }
+            runtime.host.pressReturn()
+        }
+    }
+
+    /// Returns to the task what was sent to its session and never submitted.
+    private func giveBack(_ id: UUID) {
+        guard let texts = sending.removeValue(forKey: id), !texts.isEmpty else { return }
+        pendingPaste[id] = nil
+        delegations.undelivered(id, texts.map(\.text).joined(separator: "\n\n"))
+    }
+
+    /// Puts text in the prompt of a session that may have just been opened: it waits for the prompt to be there.
+    func prefill(_ text: String, in runtime: SessionRuntime) {
+        let booting = !runtime.hasConversation && (runtime.isCodex || (runtime.claudeSessionId == nil && runtime.status == .working))
+        guard booting else {
+            deliver(text, to: runtime)
+            return
+        }
+        pendingPaste[runtime.id] = text
+        // Claude says when it is ready (SessionStart); a Codex not started yet watches for it by itself.
+        if runtime.isCodex, runtime.host.isRunning { pasteWhenReady(runtime, launch: runtime.launch) }
+    }
+
     /// A recado typed only once a hibernated session is back.
     func hasPendingPaste(_ id: UUID) -> Bool { pendingPaste[id] != nil }
 
     /// Applies a hook and returns what the hook should print for Claude Code, if anything.
     private func applyHook(_ payload: JSONValue, to runtime: SessionRuntime) -> String? {
         guard let update = HookEvent.update(from: payload) else { return nil }
+        runtime.heardFrom = true
         if let path = update.transcriptPath { runtime.transcriptPath = path }
         // `/titulo` is answered here and its prompt blocked: no turn starts, so nothing else changes.
         if update.event == "UserPromptSubmit", let prompt = update.prompt, TitleCommand.parse(prompt) != nil {
@@ -861,7 +1019,10 @@ final class AppModel {
         }
         if update.status == .idle, let text = pendingPaste.removeValue(forKey: runtime.id) {
             // SessionStart comes a moment before the prompt accepts input.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak runtime] in runtime?.host.paste(text) }
+            let launch = runtime.launch
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak runtime] in
+                if let runtime, runtime.launch == launch { runtime.host.paste(text) }
+            }
         }
         let before = runtime.status
         // Hibernating ends Claude on purpose: its SessionEnd must not mark the session as over.
@@ -896,7 +1057,10 @@ final class AppModel {
             followBranch(runtime)
         }
         persist(runtime)
-        if runtime.status == .waiting, before != .waiting { announceWaiting(runtime) }
+        if runtime.isCodex { readCodexContext(runtime) }
+        // A delegated task tells through its parent, once.
+        if runtime.status == .waiting, before != .waiting, delegations.of(child: runtime.id) == nil { announceWaiting(runtime) }
+        delegations.heard(update, from: runtime)
         updateBadge()
         if runtime.status != before { updateKeepAwake() }
 
@@ -917,6 +1081,15 @@ final class AppModel {
             }
         }
         return nil
+    }
+
+    /// Off the main thread: it runs after every tool the session uses.
+    private func readCodexContext(_ runtime: SessionRuntime) {
+        guard let path = runtime.transcriptPath else { return }
+        DispatchQueue.global(qos: .utility).async { [weak runtime] in
+            guard let context = CodexContext.read(path: path) else { return }
+            DispatchQueue.main.async { if let runtime, runtime.codexContext != context { runtime.codexContext = context } }
+        }
     }
 
     /// The name follows the branch while it is the branch's (or the worktree's) name: a checkout
@@ -989,10 +1162,17 @@ final class AppModel {
         if configError == nil { try? store.save(config) }
     }
 
-    private func writeClaudeFiles() throws {
-        // The small hook binary starts in a few ms; the app binary is the fallback.
+    /// The small hook binary starts in a few ms; the app binary is the fallback.
+    private var fastHook: String? {
         let hook = URL(fileURLWithPath: helperPath).deletingLastPathComponent().appendingPathComponent("workspaces-hook").path
-        let settings = FileManager.default.isExecutableFile(atPath: hook)
+        return FileManager.default.isExecutableFile(atPath: hook) ? hook : nil
+    }
+
+    private var hookCommand: String { fastHook.map(ClaudeLaunch.shellQuote) ?? ClaudeLaunch.shellQuote(helperPath) + " hook" }
+
+    private func writeClaudeFiles() throws {
+        let hook = fastHook ?? ""
+        let settings = !hook.isEmpty
             ? ClaudeLaunch.settingsJSON(hookCommand: ClaudeLaunch.shellQuote(hook),
                                         statusLineCommand: ClaudeLaunch.shellQuote(hook) + " statusline")
             : ClaudeLaunch.settingsJSON(helperPath: helperPath)
@@ -1003,9 +1183,9 @@ final class AppModel {
 }
 
 /// Sessions left behind by an earlier run that crashed: Claude processes adopted by launchd
-/// that carry this app's settings file. Only those are touched.
+/// that carry this app's settings file, and Codex ones that carry its folder. Only those are touched.
 enum Orphans {
-    static func reap(settingsPath: String) {
+    static func reap(settingsPath: String, owner: String) {
         DispatchQueue.global(qos: .utility).async {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -1019,7 +1199,7 @@ enum Orphans {
             for line in output.split(separator: "\n") {
                 let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
                 guard parts.count == 3, let pid = pid_t(parts[0]), parts[1] == "1",
-                      parts[2].contains("--settings \(settingsPath)") else { continue }
+                      parts[2].contains("--settings \(settingsPath)") || parts[2].contains(owner) else { continue }
                 orphans.append(pid)
             }
             for pid in orphans {
