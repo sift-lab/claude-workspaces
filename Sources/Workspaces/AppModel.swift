@@ -960,17 +960,25 @@ final class AppModel {
     }
 
     /// Types a message and presses Return: an answer the person already gave in the app. Wakes or reopens the session first.
-    func send(_ text: String, to runtime: SessionRuntime) {
+    /// `preamble` goes before it, and is not part of what returns to the task when nothing is delivered.
+    func send(_ text: String, after preamble: String? = nil, to runtime: SessionRuntime) {
         let id = runtime.id
+        // What is typed in a shell runs as a command.
+        if runtime.shellOnly, runtime.host.isRunning {
+            return delegations.undelivered(id, text, "A sessão da tarefa está com um shell aberto. Feche o shell e tente de novo.")
+        }
+        // A stopped process still shows its prompt, and takes nothing.
+        if runtime.sleep == .frozen { wake(id) }
+        let typed = [preamble, text].compactMap { $0 }.joined(separator: "\n\n")
         let message = UUID()
         sending[id, default: []].append((message, text))
         // A process that has not said anything yet is still starting, and would lose what is typed.
         let resting = runtime.sleep == .hibernated || !runtime.host.isRunning || !runtime.heardFrom
         if runtime.sleep != .hibernated, resting {
-            pendingPaste[id] = [pendingPaste[id], text].compactMap { $0 }.joined(separator: "\n\n")
+            pendingPaste[id] = [pendingPaste[id], typed].compactMap { $0 }.joined(separator: "\n\n")
             if !runtime.host.isRunning { restart(id) } else if runtime.isCodex { pasteWhenReady(runtime, launch: runtime.launch) }
         } else {
-            deliver(text, to: runtime)
+            deliver(typed, to: runtime)
         }
         Task { @MainActor [weak self] in
             // Up to 40 s for a session on its way back; then the text it was given has 1,5 s to be typed.

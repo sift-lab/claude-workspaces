@@ -106,7 +106,8 @@ final class DelegationCenter {
             }
             if let child = model.session(d.child), let reply = d.reply {
                 update(id) { $0.reply = nil }
-                model.send(reply, to: child)
+                // A session that ended before its first turn never got the task.
+                model.send(reply, after: child.hasConversation ? nil : firstMessage(d), to: child)
             } else {
                 begin(d)
             }
@@ -156,10 +157,14 @@ final class DelegationCenter {
             $0.project = project
             $0.reply = nil
         }
-        var text = DelegationMessage.first(d, parentName: parentName(d), parentSide: parentSide(d), contextFile: d.contextFile)
+        var text = firstMessage(d)
         if let reply = d.reply { text += "\n\nEsta tarefa já foi começada nesta cópia. Correção pedida: \(reply)" }
         model.newDelegatedSession(id: child, side: d.side, projectId: project, folder: copy.work,
                                   worktree: URL(fileURLWithPath: copy.folder).lastPathComponent, title: SessionTitle.given(d.task), prompt: text)
+    }
+
+    private func firstMessage(_ d: Delegation) -> String {
+        DelegationMessage.first(d, parentName: parentName(d), parentSide: parentSide(d), contextFile: d.contextFile)
     }
 
     /// Something only the person can sort out, asked like any other question.
@@ -363,13 +368,13 @@ final class DelegationCenter {
     }
 
     /// The session did not come back in time to get a message: it is kept, and the task stops asking for another try.
-    func undelivered(_ session: UUID, _ text: String) {
+    func undelivered(_ session: UUID, _ text: String, _ problem: String = "A sessão não ficou pronta para receber a mensagem.") {
         guard let d = of(child: session), d.state != .accepted else { return }
         update(d.id) { $0.returned(text) }
         // Already stopped (the session died on its way up) or back in the queue: only the message was missing.
         // When the app is closing, the task picks up from the queue at the next opening (`afterRestart`).
         guard !closing, d.state != .asking, d.state != .queued else { return }
-        stop(d.id, "A sessão não ficou pronta para receber a mensagem.")
+        stop(d.id, problem)
         pump()
     }
 
