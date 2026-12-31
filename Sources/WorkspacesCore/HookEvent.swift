@@ -11,6 +11,8 @@ public struct HookUpdate: Equatable, Sendable {
     public var cwd: String?
     /// The conversation's .jsonl, as Claude Code reports it.
     public var transcriptPath: String?
+    /// The name the conversation has in Claude Code (`/rename`, `/resume`), when it has one.
+    public var sessionTitle: String?
     /// SessionStart only: "startup", "resume", "clear", "compact" or "fork".
     public var source: String?
     /// True when the event starts a new task, so the old activity phrase no longer applies.
@@ -52,6 +54,8 @@ public enum HookEvent {
         guard let event = payload["hook_event_name"]?.stringValue else { return nil }
         var update = HookUpdate(event: event, status: nil, claudeSessionId: payload["session_id"]?.stringValue,
                                 cwd: payload["cwd"]?.stringValue, transcriptPath: payload["transcript_path"]?.stringValue)
+
+        update.sessionTitle = payload["session_title"]?.stringValue
 
         switch event {
         case "SessionStart":

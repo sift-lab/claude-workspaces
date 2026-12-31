@@ -26,6 +26,10 @@ final class SessionRuntime: Identifiable {
     var titleHistory: [String] = []
     /// The prompt being named right now; shown in place of the title meanwhile.
     var titlePending: String?
+    /// The last name the app gave the conversation inside Claude Code, or took from it.
+    @ObservationIgnored var conversationName: String?
+    /// After a /clear Claude Code gives the new conversation the old one's name, until its first prompt.
+    @ObservationIgnored var carriesOldName = false
     /// The first prompt of the conversation and the latest ones, for naming it again.
     @ObservationIgnored var prompts: [String] = []
     /// Increases with every naming, so an answer for a task that was cleared is dropped.

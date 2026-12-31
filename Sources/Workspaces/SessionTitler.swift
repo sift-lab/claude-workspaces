@@ -27,11 +27,65 @@ final class SessionTitler {
         if let title = runtime.title {
             runtime.titleHistory = Array(([title.tab] + runtime.titleHistory.filter { $0 != title.tab }).prefix(5))
         }
+        forget(runtime)
+        runtime.carriesOldName = true
+        model.persist(runtime)
+    }
+
+    /// `/resume` picked another conversation: it keeps its own name, or gets one from its prompts.
+    func switched(_ runtime: SessionRuntime, name: String?) {
+        forget(runtime)
+        runtime.conversationName = nil
+        runtime.carriesOldName = false
+        if ConversationTitle.step(title: nil, current: name, sent: nil, generic: projectName(runtime)) == .keep,
+           model.config.generateTitles {
+            regenerate(runtime)
+        }
+        model.persist(runtime)
+    }
+
+    /// SessionStart and UserPromptSubmit: what the hook prints so `/resume` lists the conversation by
+    /// the app's title. A title still being written goes with the next prompt, or when it reopens.
+    func nameConversation(_ runtime: SessionRuntime, update: HookUpdate) -> String? {
+        if runtime.carriesOldName, runtime.title == nil {
+            // The old task's name would stay on the new conversation: its first prompt names it for now.
+            guard update.event == "UserPromptSubmit", let prompt = update.prompt else { return nil }
+            let name = SessionTitle.clean(prompt, limit: SessionTitle.fullLimit)
+            return name.isEmpty ? nil : send(name, runtime: runtime, event: update.event)
+        }
+        switch ConversationTitle.step(title: runtime.title, current: update.sessionTitle, sent: runtime.conversationName,
+                                      generic: projectName(runtime)) {
+        case .keep:
+            return nil
+        case .send(let name):
+            return send(name, runtime: runtime, event: update.event)
+        case .adopt(let name):
+            runtime.titleRequest += 1
+            runtime.titlePending = nil
+            // Whole, as typed: a cut or cleaned copy would be sent back over the person's name.
+            runtime.title = SessionTitle(tab: SessionTitle.clean(name, limit: SessionTitle.tabLimit), full: name, pinned: true)
+            runtime.conversationName = name
+            model.persist(runtime)
+            return nil
+        }
+    }
+
+    private func send(_ name: String, runtime: SessionRuntime, event: String) -> String {
+        runtime.conversationName = name
+        runtime.carriesOldName = false
+        model.persist(runtime)
+        return ConversationTitle.reply(event: event, name: name)
+    }
+
+    private func forget(_ runtime: SessionRuntime) {
         runtime.title = nil
         runtime.titlePending = nil
         runtime.prompts = []
         runtime.titleRequest += 1
-        model.persist(runtime)
+    }
+
+    private func projectName(_ runtime: SessionRuntime) -> String {
+        model.project(runtime.projectId)?.project.name ?? ""
     }
 
     /// Renomear: the person's names, kept or not.

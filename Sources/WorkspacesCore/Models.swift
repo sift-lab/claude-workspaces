@@ -23,9 +23,12 @@ public struct SavedSession: Codable, Hashable, Identifiable, Sendable {
     public var title: SessionTitle?
     /// Tab names of the tasks this session had before a /clear, newest first.
     public var titleHistory: [String]
+    /// The last name the app gave the conversation inside Claude Code, or took from it.
+    public var conversationName: String?
 
     public init(id: UUID, label: String, claudeSessionId: String? = nil, worktree: String? = nil, cwd: String? = nil,
-                terminal: Bool = false, target: SessionTarget? = nil, title: SessionTitle? = nil, titleHistory: [String] = []) {
+                terminal: Bool = false, target: SessionTarget? = nil, title: SessionTitle? = nil, titleHistory: [String] = [],
+                conversationName: String? = nil) {
         self.id = id
         self.label = label
         self.claudeSessionId = claudeSessionId
@@ -35,6 +38,7 @@ public struct SavedSession: Codable, Hashable, Identifiable, Sendable {
         self.target = target
         self.title = title
         self.titleHistory = titleHistory
+        self.conversationName = conversationName
     }
 
     public init(from decoder: Decoder) throws {
@@ -49,6 +53,7 @@ public struct SavedSession: Codable, Hashable, Identifiable, Sendable {
         target = (try? c.decodeIfPresent(SessionTarget.self, forKey: .target)) ?? nil
         title = try c.decodeIfPresent(SessionTitle.self, forKey: .title)
         titleHistory = try c.decodeIfPresent([String].self, forKey: .titleHistory) ?? []
+        conversationName = try c.decodeIfPresent(String.self, forKey: .conversationName)
     }
 }
 

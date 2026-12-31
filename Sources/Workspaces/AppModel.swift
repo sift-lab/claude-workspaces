@@ -407,6 +407,7 @@ final class AppModel {
         runtime.cwd = saved.cwd
         runtime.title = saved.title
         runtime.titleHistory = saved.titleHistory
+        runtime.conversationName = saved.conversationName
         sessions.append(runtime)
         start(runtime, project: project, prompt: prompt)
         return runtime
@@ -442,7 +443,6 @@ final class AppModel {
             projectPath: folder,
             settingsFile: AppPaths.claudeSettingsFile.path,
             mcpConfigFile: mcpConfigFile(for: runtime.id),
-            name: "\(project.name) \(runtime.label)",
             resumeId: resumeId,
             worktree: worktree,
             prompt: prompt,
@@ -773,6 +773,7 @@ final class AppModel {
             project.savedSessions[i].label = runtime.label
             project.savedSessions[i].title = runtime.title
             project.savedSessions[i].titleHistory = runtime.titleHistory
+            project.savedSessions[i].conversationName = runtime.conversationName
             // Nil right after a /clear, until the new conversation has a message: a relaunch then
             // starts clean instead of reopening the conversation that was cleared.
             project.savedSessions[i].claudeSessionId = runtime.conversation.resumable
@@ -879,6 +880,7 @@ final class AppModel {
             runtime.setActivity(phrase)
         }
         let resumable = runtime.conversation.resumable
+        let conversation = runtime.conversation.current
         if runtime.conversation.apply(update) {
             ConversationLog.append(session: runtime.id, label: runtime.label, update: update,
                                    from: resumable, to: runtime.conversation.resumable)
@@ -900,10 +902,18 @@ final class AppModel {
         updateBadge()
         if runtime.status != before { updateKeepAwake() }
 
+        var output: String?
         switch update.event {
         case "SessionStart" where update.source == "clear":
             titler.cleared(runtime)
+        case "SessionStart":
+            // `/resume` inside the session opened another conversation: the title was the other one's.
+            if update.source == "resume", let conversation, conversation != runtime.conversation.current {
+                titler.switched(runtime, name: update.sessionTitle)
+            }
+            output = titler.nameConversation(runtime, update: update)
         case "UserPromptSubmit":
+            output = titler.nameConversation(runtime, update: update)
             if let prompt = update.prompt { _ = titler.promptSubmitted(prompt, runtime: runtime) }
         default:
             break
@@ -916,7 +926,7 @@ final class AppModel {
                 self?.accounts.moveSessions()
             }
         }
-        return nil
+        return output
     }
 
     /// The name follows the branch while it is the branch's (or the worktree's) name: a checkout
